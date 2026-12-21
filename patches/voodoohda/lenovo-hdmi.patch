@@ -1,0 +1,206 @@
+--- a/tranc/VoodooHDADevice.h
++++ b/tranc/VoodooHDADevice.h
+@@ -452,6 +452,8 @@
+ 	nid_t getHDMIPinForChannel(Channel *channel);
+ //  UInt16 diagnosticFlagsForPin(int cad, nid_t pinNid) const;
+ 	void updateHDMIEnginePresence();
++    void refreshAtiHdmiEngines();
++    bool lenovoOnPin9 = false;
+ 	void setupIntelHdmi(Codec* codec);
+   void intelHdmiPollPresence();
+   void intelHdmiPrepareStream(Channel *channel);
+--- a/tranc/VoodooHDADevice.cpp
++++ b/tranc/VoodooHDADevice.cpp
+@@ -2345,6 +2345,15 @@
+  * For analog pins, only presence (bit 0) is meaningful.
+  * (Based on FreeBSD hdaa_unsol_intr)
+  */
++// Our bootloader build refreshes deferred engines when the framebuffer
++// publishes its real connector. The notifier lock must already be released.
++void VoodooHDADevice::refreshAtiHdmiEngines()
++{
++    LOCK();
++    updateHDMIEnginePresence();
++    UNLOCK();
++}
++
+ void VoodooHDADevice::updateHDMIEnginePresence()
+ {
+   /* First pass: read pin sense for all engines and find which have presence.
+--- a/tranc/VoodooHDAFramebufferNotifier.cpp
++++ b/tranc/VoodooHDAFramebufferNotifier.cpp
+@@ -535,7 +535,16 @@
+     initGPUAudioIfNeeded();
+ 	}
+ 
+-	IOLockUnlock(mLock);
++    // Only this GPU's primary framebuffer supplies the verified Lenovo EDID
++    // and audio-codec-info. Do not infer the monitor from the GPU family.
++    nid_t pin = -1;
++    if (mDevice && conn->edidValid && conn->mappedPinNid == 9 &&
++        vhdaReadAMDAudioCodecInfoPin(fb, &pin) && fb->getProperty("phx-edid-live") == kOSBooleanTrue) {
++        const bool ok = lenovo::matches(mDevice->mDeviceId, pin, conn->edidData, conn->edidLen);
++        __atomic_store_n(&mDevice->lenovoOnPin9, ok, __ATOMIC_RELEASE);
++    }
++    IOLockUnlock(mLock);
++    if (mDevice) mDevice->refreshAtiHdmiEngines();
+ }
+ 
+ void VoodooHDAFramebufferNotifier::handleFramebufferTerminated(IOService *fb)
+@@ -550,6 +559,8 @@
+ 			conn->fbNotifier->remove();
+ 			conn->fbNotifier = NULL;
+ 		}
++        if (mDevice && conn->mappedPinNid == 9)
++            __atomic_store_n(&mDevice->lenovoOnPin9, false, __ATOMIC_RELEASE);
+ 		clearWidgetELD(conn);
+ 		if (conn->edidData) { IOFree(conn->edidData, conn->edidLen); conn->edidData = NULL; }
+ 		if (conn->eld) { IOFree(conn->eld, conn->eldLen); conn->eld = NULL; }
+@@ -560,6 +571,7 @@
+ 		break;
+ 	}
+ 	IOLockUnlock(mLock);
++    if (mDevice) mDevice->refreshAtiHdmiEngines();
+ }
+ 
+ /* ---------- IOService interest handler (replaces IOFramebuffer notification) ---------- */
+@@ -589,6 +601,7 @@
+ 			      conn->speakerAllocation, conn->numSADs);
+ 		}
+ 		IOLockUnlock(self->mLock);
++        if (self->mDevice) self->mDevice->refreshAtiHdmiEngines();
+ 	} else if (messageType == kIOMessageServiceIsTerminated) {
+ 		FBLOG("interestHandler: service terminated fb=%p pin=%d", provider, conn->mappedPinNid);
+ 	}
+--- a/tranc/VoodooHDAEngine.h
++++ b/tranc/VoodooHDAEngine.h
+@@ -8,6 +8,7 @@
+ #include <IOKit/audio/IOAudioEngine.h>
+ 
+ #include "Private.h"
++#include "LenovoVolume.h"
+ 
+ class VoodooHDADevice;
+ 
+@@ -32,6 +33,8 @@
+ 	VoodooHDADevice *mDevice;
+ 	IOAudioStream *mStream;
+ 	bool emptyStream;
++    bool lenovoHdmi = false;
++    lenovo::Volume hdmiVolume;
+ 
+ 	const char *mPortName;
+ 	char mPortNameBuf[64];
+--- a/tranc/VoodooHDAEngine.cpp
++++ b/tranc/VoodooHDAEngine.cpp
+@@ -369,7 +369,17 @@
+ 	ASSERT(mDevice);
+ 
+ 	mVerbose = mDevice->mVerbose;
+-	getPortName();
++    lenovoHdmi = __atomic_load_n(&mDevice->lenovoOnPin9, __ATOMIC_ACQUIRE) &&
++        getEngineDirection() == kIOAudioStreamDirectionOutput &&
++        mDevice->getHDMIPinForChannel(mChannel) == 9 &&
++        HDA_PARAM_SUPP_PCM_SIZE_RATE_16BIT(mChannel->supPcmSizeRates);
++    if (lenovoHdmi) {
++        mPortName = lenovo::label;
++        mPortType = kIOAudioDeviceTransportTypeHdmi;
++        setProperty("LenovoHDMIVolume", kOSBooleanTrue);
++    } else {
++        getPortName();
++    }
+ 
+ 	logMsg("setDesc portName = %s\n", mPortName);
+ 	setDescription(mPortName);
+@@ -539,7 +549,7 @@
+ 		 *     sample rate, since it can fit all sized AC3 packets.
+ 		 *   - Client must deliver AC3 encapsulated in S/PDIF (encapsulation is not done in clipOutputSamples).
+ 		 */
+-        if(HDA_PARAM_SUPP_STREAM_FORMATS_AC3(supStreamFormats) && sampleRate.whole >= 32000U && sampleRate.whole <= 48000U) {
++        if(!lenovoHdmi && HDA_PARAM_SUPP_STREAM_FORMATS_AC3(supStreamFormats) && sampleRate.whole >= 32000U && sampleRate.whole <= 48000U) {
+             format.fNumChannels = 2;
+             format.fBitDepth = 16;
+             format.fBitWidth = 16;
+@@ -559,6 +569,9 @@
+             formatEx.fBytesPerPacket = format.fNumChannels * (format.fBitWidth / 8);
+             mStream->addAvailableFormat(&format, &formatEx, &sampleRate, &sampleRate);
+ 	}
++    // The verified AMD pin offers stereo 16-bit PCM. Never advertise
++    // encoded passthrough or an unscaled format with this software control.
++    if (lenovoHdmi) continue;
+ 	if (HDA_PARAM_SUPP_PCM_SIZE_RATE_24BIT(supPcmSizeRates)) {
+ 		format.fBitDepth = 24;
+ 		format.fBitWidth = 32;
+@@ -889,6 +902,18 @@
+ 
+ 	idupper = mChannel->streamId << 16;
+ 
++    if (lenovoHdmi) {
++        control = IOAudioLevelControl::createVolumeControl(lenovo::initial, 0, lenovo::full,
++            lenovo::minDb, 0, kIOAudioControlChannelIDAll, kIOAudioControlChannelNameAll,
++            idupper, usage);
++        if (!control) goto Done;
++        control->setValueChangeHandler((IOAudioControl::IntValueChangeHandler)volumeChangeHandler, this);
++        const IOReturn added = addDefaultAudioControl(control);
++        control->release();
++        if (added != kIOReturnSuccess) goto Done;
++        goto createMuteControl;
++    }
++
+ 	if (mChannel->funcGroup->audio.assocs[mChannel->assocNum].digital) {
+ 		/*
+ 		 * Some digital pin complexes have mute control
+@@ -961,7 +986,10 @@
+     }
+ 	
+     control->setValueChangeHandler((IOAudioControl::IntValueChangeHandler)muteChangeHandler, this);
+-    this->addDefaultAudioControl(control);
++    if (addDefaultAudioControl(control) != kIOReturnSuccess && lenovoHdmi) {
++        control->release();
++        goto Done;
++    }
+     control->release();
+ 
+ createSelectorControl:
+@@ -1012,6 +1040,7 @@
+ 
+ void VoodooHDAEngine::setPinNameForDigital(const char* name, UInt32 portType, UInt32 mask)
+ {
++    if (lenovoHdmi) return;
+ 	if (!(mask & 3U))
+ 		return;
+ 	if (!isRegistered) {
+@@ -1059,6 +1088,8 @@
+ __attribute__((visibility("hidden")))
+ IOReturn VoodooHDAEngine::volumeChanged(IOAudioControl *volumeControl, SInt32 oldValue, SInt32 newValue)
+ {
++    if (lenovoHdmi)
++        return hdmiVolume.setLevel(newValue) ? kIOReturnSuccess : kIOReturnBadArgument;
+ 	if(mVerbose >2)
+ 		errorMsg("VoodooHDAEngine[%p]::volumeChanged(%p, %ld, %ld)\n", this, volumeControl, (long int)oldValue, (long int)newValue);
+ 
+@@ -1127,6 +1158,10 @@
+ __attribute__((visibility("hidden")))
+ IOReturn VoodooHDAEngine::muteChanged(IOAudioControl *muteControl, SInt32 oldValue, SInt32 newValue)
+ {
++    if (lenovoHdmi) {
++        hdmiVolume.setMute(newValue != 0);
++        return kIOReturnSuccess;
++    }
+ 	if(mVerbose >2)
+ 		errorMsg("VoodooHDAEngine[%p]::outputMuteChanged(%p, %ld, %ld)\n", this, muteControl, (long int)oldValue, (long int)newValue);
+     
+--- a/tranc/AppleAudioClip.cpp
++++ b/tranc/AppleAudioClip.cpp
+@@ -3838,6 +3838,11 @@
+ 					
+ 				case 16:
+ 					theOutputBufferSInt16 = ((SInt16*)sampleBuf) + firstSample;
++                    if (lenovoHdmi && nativeEndianInts) {
++                        hdmiVolume.render(floatMixBuf, theOutputBufferSInt16, numSamples,
++                                          Float32ToNativeInt16);
++                        break;
++                    }
+ 					if (nativeEndianInts) {
+ #if !defined(TIGER) && !defined(NO_SSE2)
+ 						if (SSE2) {

@@ -1,0 +1,410 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Vermilion contributors <vermilion@example.invalid>
+Date: Sun, 13 Dec 2026 00:00:00 +0000
+Subject: [PATCH 18/18] radv/darwin: canned navi32 (RX 7700 XT, measured) and
+ live GC 11.0.3 / GB_ADDR_CONFIG support
+
+Add the measured ASRock AMD Radeon RX 7700 XT (1002:747e, subsystem
+1849:5323, rev 0xff, GC 11.0.3, 54 CUs, 12 GiB VRAM) entry as "navi32"
+in amdgpu_devices.c. Dispatch acd_canned_gc_version() using
+ip_discovery_version for GC_11_0_0 (so Navi 31 0xb0000 and Navi 32
+0xb0003 are distinguished), accept live nonzero GB_ADDR_CONFIG from the
+kext when a canned entry leaves mmr_regs unset and return that live
+register value for AMDGPU_INFO_READ_MMR_REG(0x263e), allow VCN on
+"navi32", and auto-select the canned entry from live gc_version when
+RADV_DARWIN_CANNED is unset.
+---
+ src/amd/common/amdgpu_devices.c       | 126 ++++++++++++++++++++++++++
+ src/amd/common/darwin/ac_darwin_drm.c |  69 +++++++++++---
+ src/amd/vulkan/radv_physical_device.c |  22 +++--
+ 3 files changed, 196 insertions(+), 21 deletions(-)
+
+diff --git a/src/amd/common/amdgpu_devices.c b/src/amd/common/amdgpu_devices.c
+index b945bc5..40f19ad 100644
+--- a/src/amd/common/amdgpu_devices.c
++++ b/src/amd/common/amdgpu_devices.c
+@@ -2314,6 +2314,132 @@
+          },
+       },
+    },
++   {
++      .name = "navi32",
++      .radeon_family = CHIP_NAVI32,
++      .hw_ip_gfx = {
++         .hw_ip_version_major = 11,
++         .hw_ip_version_minor = 0,
++         .capabilities_flags = UINT64_C(0),
++         .ib_start_alignment = 32,
++         .ib_size_alignment = 32,
++         .available_rings = 0x1,
++         .ip_discovery_version = 0xb0003,
++      },
++      .hw_ip_compute = {
++         .hw_ip_version_major = 11,
++         .hw_ip_version_minor = 0,
++         .capabilities_flags = UINT64_C(0),
++         .ib_start_alignment = 32,
++         .ib_size_alignment = 32,
++         .available_rings = 0xf,
++         .ip_discovery_version = 0xb0003,
++      },
++      .fw_gfx_me = {
++         .ver = 1536,
++         .feature = 29,
++      },
++      .fw_gfx_pfp = {
++         .ver = 1701,
++         .feature = 29,
++      },
++      .fw_gfx_mec = {
++         .ver = 550,
++         .feature = 29,
++      },
++      .mmr_reg_count = 0,
++      .dev = {
++         .device_id = 0x747e,
++         .chip_rev = 0x00,
++         .external_rev = 0x20,
++         .pci_rev = 0xff,
++         .family = AMDGPU_FAMILY_GC_11_0_0,
++         .num_shader_engines = 3,
++         .num_shader_arrays_per_engine = 2,
++         .gpu_counter_freq = 100000,
++         .max_engine_clock = UINT64_C(2226000),
++         .max_memory_clock = UINT64_C(1124000),
++         .cu_active_number = 54,
++         .cu_ao_mask = 0x0,
++         .cu_bitmap = {
++            { 0x3f3, 0x3ff, 0x0, 0x0, },
++            { 0x3ff, 0xff, 0x0, 0x0, },
++            { 0x3ff, 0xff, 0x0, 0x0, },
++            { 0x0, 0x0, 0x0, 0x0, },
++         },
++         .enabled_rb_pipes_mask = 0xfff,
++         .num_rb_pipes = 12,
++         .num_hw_gfx_contexts = 8,
++         .pcie_gen = 4,
++         .ids_flags = UINT64_C(0x10),
++         .virtual_address_offset = UINT64_C(0x10000),
++         .virtual_address_max = UINT64_C(0x800000000000),
++         .virtual_address_alignment = 4096,
++         .pte_fragment_size = 2097152,
++         .gart_page_size = 4096,
++         .ce_ram_size = 0,
++         .vram_type = 9,
++         .vram_bit_width = 192,
++         .vce_harvest_config = 0,
++         .gc_double_offchip_lds_buf = 0,
++         .prim_buf_gpu_addr = UINT64_C(0),
++         .pos_buf_gpu_addr = UINT64_C(0),
++         .cntl_sb_buf_gpu_addr = UINT64_C(0),
++         .param_buf_gpu_addr = UINT64_C(0),
++         .prim_buf_size = 0,
++         .pos_buf_size = 0,
++         .cntl_sb_buf_size = 0,
++         .param_buf_size = 0,
++         .wave_front_size = 32,
++         .num_shader_visible_vgprs = 1536,
++         .num_cu_per_sh = 10,
++         .num_tcc_blocks = 16,
++         .gs_vgt_table_depth = 32,
++         .gs_prim_buffer_depth = 1792,
++         .max_gs_waves_per_vgt = 32,
++         .pcie_num_lanes = 16,
++         .cu_ao_bitmap = {
++            { 0x0, 0x0, 0x0, 0x0, },
++            { 0x0, 0x0, 0x0, 0x0, },
++            { 0x0, 0x0, 0x0, 0x0, },
++            { 0x0, 0x0, 0x0, 0x0, },
++         },
++         .high_va_offset = UINT64_C(0xffff800000000000),
++         .high_va_max = UINT64_C(0xffffffffffbf0000),
++         .pa_sc_tile_steering_override = 0,
++         .tcc_disabled_mask = UINT64_C(0x50a0),
++         .min_engine_clock = UINT64_C(500000),
++         .min_memory_clock = UINT64_C(96000),
++         .tcp_cache_size = 32,
++         .num_sqc_per_wgp = 1,
++         .sqc_data_cache_size = 16,
++         .sqc_inst_cache_size = 32,
++         .gl1c_cache_size = 256,
++         .gl2c_cache_size = 4096,
++         .mall_size = UINT64_C(50331648),
++         .enabled_rb_pipes_mask_hi = 0,
++      },
++      .mem = {
++         .vram = {
++            .total_heap_size = UINT64_C(12868124672),
++            .usable_heap_size = UINT64_C(12661858304),
++            .heap_usage = UINT64_C(832552960),
++            .max_allocation = UINT64_C(9496393728),
++         },
++         .cpu_accessible_vram = {
++            .total_heap_size = UINT64_C(12868124672),
++            .usable_heap_size = UINT64_C(12661858304),
++            .heap_usage = UINT64_C(832552960),
++            .max_allocation = UINT64_C(9496393728),
++         },
++         .gtt = {
++            .total_heap_size = UINT64_C(16709177344),
++            .usable_heap_size = UINT64_C(16693202944),
++            .heap_usage = UINT64_C(64376832),
++            .max_allocation = UINT64_C(12519902208),
++         },
++      },
++   },
+    {
+       .name = "navi33",
+       .radeon_family = CHIP_NAVI33,
+diff --git a/src/amd/common/darwin/ac_darwin_drm.c b/src/amd/common/darwin/ac_darwin_drm.c
+index 0577685..1375c4f 100644
+--- a/src/amd/common/darwin/ac_darwin_drm.c
++++ b/src/amd/common/darwin/ac_darwin_drm.c
+@@ -71,8 +71,10 @@ struct amdgpu_bo {
+ struct acd_core {
+    int refcount;
+    uint32_t minor; /* ABI minor the kernel reported */
++   uint32_t gb_addr_config; /* live GB_ADDR_CONFIG from QueryInfo/ReadRegs */
+    bool shared; /* the process-wide core (false: the private HOST_BO stand-in core) */
+    bool used_vcn;
++   const struct amdgpu_device *canned;
+    struct acd_kext *kext; /* NULL in the HOST_BO stand-in */
+    struct amdgpu_va_manager *va_mgr;
+    struct util_sync_provider *sync; /* master; every device holds a clone */
+@@ -101,13 +103,25 @@ static struct acd_core *g_core;
+ static const struct amdgpu_device *
+ find_canned(const char *name);
+ 
+-/* Canned device selection: RADV_DARWIN_CANNED names an amdgpu_devices[] entry, default "phoenix"
+- * (Radeon 780M / gfx1103 / GC 11.0.1). The values that used to be gfx1201 constants come from it. */
++/* Canned device selection: RADV_DARWIN_CANNED names an amdgpu_devices[] entry, default "navi32"
++ * (RX 7700 XT / gfx1101 / GC 11.0.3); live QueryInfo gc_version auto-switches when unset. */
+ const struct amdgpu_device *
+ acd_canned_device(void)
+ {
+    const char *name = getenv("RADV_DARWIN_CANNED");
+-   return find_canned(name && *name ? name : "navi31_xt");   /* navi31 fork: RX 7900 XT */
++   return find_canned(name && *name ? name : "navi32");
++}
++
++static const struct amdgpu_device *
++canned_for_gc_version(uint32_t gc_ver)
++{
++   switch (gc_ver) {
++   case (11u << 16) | (0u << 8) | 0u: return find_canned("navi31_xt");
++   case (11u << 16) | (0u << 8) | 1u: return find_canned("phoenix");
++   case (11u << 16) | (0u << 8) | 3u: return find_canned("navi32");
++   case (12u << 16) | (0u << 8) | 1u: return find_canned("gfx1201");
++   default: return NULL;
++   }
+ }
+ 
+ uint32_t
+@@ -124,7 +138,10 @@ uint32_t
+ acd_canned_gc_version(const struct amdgpu_device *d)
+ {
+    switch (d->dev.family) {
+-   case AMDGPU_FAMILY_GC_11_0_0: return (11u << 16) | (0u << 8) | 0u;   /* Navi 31 */
++   case AMDGPU_FAMILY_GC_11_0_0:
++      if (d->hw_ip_gfx.ip_discovery_version)
++         return d->hw_ip_gfx.ip_discovery_version; /* 0xb0000 Navi 31, 0xb0003 Navi 32 */
++      return (11u << 16) | (0u << 8) | 0u;
+    case AMDGPU_FAMILY_GC_11_0_1: return (11u << 16) | (0u << 8) | 1u;
+    case AMDGPU_FAMILY_GC_12_0_0: return (12u << 16) | (0u << 8) | 1u;
+    default: return 0;
+@@ -161,7 +178,8 @@ env_is_1(const char *name)
+ 
+ /* Hello, live checks and the info snapshot; every failure is one clear stderr line. */
+ static int
+-acd_native_handshake(struct acd_kext *kext, const struct amdgpu_device *canned, uint32_t *minor_out)
++acd_native_handshake(struct acd_kext *kext, bool allow_autodetect, const struct amdgpu_device **cannedp,
++                     uint32_t *minor_out, uint32_t *gb_out)
+ {
+    struct acd_hello h;
+    int r = acd_kext_hello(kext, &h);
+@@ -187,6 +205,13 @@ acd_native_handshake(struct acd_kext *kext, const struct amdgpu_device *canned,
+       return r;
+    }
+ 
++   if (allow_autodetect && info.gc_version) {
++      const struct amdgpu_device *matched = canned_for_gc_version(info.gc_version);
++      if (matched)
++         *cannedp = matched;
++   }
++   const struct amdgpu_device *canned = *cannedp;
++
+    /* GB_ADDR_CONFIG: the tiling layout the canned info and S1d's image assume. QueryInfo carries the live value
+     * (n48n_info.gb_addr_config); ReadRegs is root-only and refused for a user-application (G4 APP) session, so it is
+     * only the fallback for a kernel that left the field 0. */
+@@ -198,12 +223,14 @@ acd_native_handshake(struct acd_kext *kext, const struct amdgpu_device *canned,
+          return r;
+       }
+    }
+-   if (gb != acd_canned_gb_addr_config(canned) && !env_is_1("RADV_DARWIN_ALLOW_ADDRCFG")) {
++   const uint32_t canned_gb = acd_canned_gb_addr_config(canned);
++   if ((canned_gb ? gb != canned_gb : !gb) && !env_is_1("RADV_DARWIN_ALLOW_ADDRCFG")) {
+       fprintf(stderr, "radv-darwin: live GB_ADDR_CONFIG 0x%08x != canned %s 0x%08x (set "
+                       "RADV_DARWIN_ALLOW_ADDRCFG=1 to override)\n",
+-              gb, canned->name, acd_canned_gb_addr_config(canned));
++              gb, canned->name, canned_gb);
+       return -ENODEV;
+    }
++   *gb_out = gb;
+ 
+    /* The canned VA ranges must lie inside the kernel's. */
+    const struct drm_amdgpu_info_device *di = &canned->dev;
+@@ -240,18 +267,19 @@ acd_device_kext(acd_device_handle dev, uint32_t *abi_minor)
+ 
+ /* Builds the core: connection (unless the HOST_BO stand-in), handshake, VA manager, master provider. */
+ static int
+-acd_core_create(const struct amdgpu_device *canned, bool host_bo, struct acd_core **out)
++acd_core_create(const struct amdgpu_device *canned, bool host_bo, bool allow_autodetect, struct acd_core **out)
+ {
+    struct acd_core *c = calloc(1, sizeof(*c));
+    if (!c)
+       return -ENOMEM;
+    pthread_mutex_init(&c->bo_lock, NULL);
+    c->refcount = 1;
++   c->canned = canned;
+ 
+    if (!host_bo) {
+       int r = acd_kext_open(&c->kext);
+       if (r == 0)
+-         r = acd_native_handshake(c->kext, canned, &c->minor);
++         r = acd_native_handshake(c->kext, allow_autodetect, &c->canned, &c->minor, &c->gb_addr_config);
+       if (r) {
+          acd_kext_destroy(c->kext);
+          pthread_mutex_destroy(&c->bo_lock);
+@@ -273,7 +301,7 @@ acd_core_create(const struct amdgpu_device *canned, bool host_bo, struct acd_cor
+       return -ENOMEM;
+    }
+ 
+-   const struct drm_amdgpu_info_device *di = &canned->dev;
++   const struct drm_amdgpu_info_device *di = &c->canned->dev;
+    /* gfx12: RADV needs half of the VA range reserved for PRT, as on Linux. */
+    amdgpu_va_manager_init2(c->va_mgr, di->virtual_address_offset, di->virtual_address_max, di->high_va_offset,
+                            di->high_va_max, di->virtual_address_alignment, AMDGPU_VA_MGR_RESERVE_HALF_VA_FOR_PRT);
+@@ -308,19 +336,21 @@ acd_device_initialize(uint32_t *drm_major, uint32_t *drm_minor, acd_device_handl
+       return -ENODEV;
+    }
+ 
++   const char *canned_env = getenv("RADV_DARWIN_CANNED");
++   const bool allow_autodetect = !canned_env || !*canned_env;
+    const bool mock = env_is_1("RADV_DARWIN_MOCK");
+    dev->host_bo = env_is_1("RADV_DARWIN_HOST_BO") && !mock;
+ 
+    int r = 0;
+    if (dev->host_bo) {
+-      r = acd_core_create(dev->canned, true, &dev->core); /* private, no kext */
++      r = acd_core_create(dev->canned, true, false, &dev->core); /* private, no kext */
+    } else {
+       pthread_mutex_lock(&g_core_lock);
+       if (g_core) {
+          g_core->refcount++;
+          dev->core = g_core;
+       } else {
+-         r = acd_core_create(dev->canned, false, &g_core);
++         r = acd_core_create(dev->canned, false, allow_autodetect, &g_core);
+          if (r == 0) {
+             g_core->shared = true;
+             dev->core = g_core;
+@@ -332,6 +362,7 @@ acd_device_initialize(uint32_t *drm_major, uint32_t *drm_minor, acd_device_handl
+       free(dev);
+       return r;
+    }
++   dev->canned = dev->core->canned;
+ 
+    dev->sync = dev->core->sync->clone(dev->core->sync);
+    if (!dev->sync) {
+@@ -380,6 +411,8 @@ acd_get_marketing_name(acd_device_handle dev)
+       return "AMD Radeon 780M Graphics";
+    if (!strcmp(dev->canned->name, "navi31_xt"))
+       return "AMD Radeon RX 7900 XT";
++   if (!strcmp(dev->canned->name, "navi32"))
++      return "AMD Radeon RX 7700 XT";
+    return ACD_MARKETING_NAME;
+ }
+ 
+@@ -423,10 +456,15 @@ acd_va_range_query(acd_device_handle dev, enum amdgpu_gpu_va_range type, uint64_
+ /* ---- AMDGPU_INFO: canned, the same nine ids the Linux drm-shim answers ---- */
+ 
+ static void
+-info_read_mmr_reg(const struct amdgpu_device *d, uint32_t reg, uint32_t count, uint32_t instance,
++info_read_mmr_reg(const struct acd_device *dev, uint32_t reg, uint32_t count, uint32_t instance,
+                   uint32_t *vals)
+ {
++   const struct amdgpu_device *d = dev->canned;
+    for (uint32_t i = 0; i < count; i++) {
++      if (reg + i == ACD_GB_ADDR_CONFIG_REG && instance == 0xffffffffu && dev->core->gb_addr_config) {
++         vals[i] = dev->core->gb_addr_config;
++         continue;
++      }
+       bool found = false;
+       uint32_t val = 0;
+       for (uint32_t j = 0; j < d->mmr_reg_count; j++) {
+@@ -491,7 +529,8 @@ acd_info_memory(struct acd_device *dev, const struct drm_amdgpu_info *info, void
+ static bool
+ acd_vcn(const struct acd_device *dev)
+ {
+-   if (!dev->core->kext || strcmp(dev->canned->name, "navi31_xt"))
++   if (!dev->core->kext ||
++       (strcmp(dev->canned->name, "navi31_xt") && strcmp(dev->canned->name, "navi32")))
+       return false;
+    if (env_is_1("RADV_DARWIN_VCN"))
+       return true;
+@@ -565,7 +604,7 @@ acd_info(struct acd_device *dev, const struct drm_amdgpu_info *info)
+          *(struct drm_amdgpu_info_firmware *)out = (struct drm_amdgpu_info_firmware){.ver = 0x09118016};
+       return 0;
+    case AMDGPU_INFO_READ_MMR_REG:
+-      info_read_mmr_reg(d, info->read_mmr_reg.dword_offset, info->read_mmr_reg.count,
++      info_read_mmr_reg(dev, info->read_mmr_reg.dword_offset, info->read_mmr_reg.count,
+                         info->read_mmr_reg.instance, out);
+       return 0;
+    case AMDGPU_INFO_DEV_INFO: {
+diff --git a/src/amd/vulkan/radv_physical_device.c b/src/amd/vulkan/radv_physical_device.c
+index 678eeda..5590520 100644
+--- a/src/amd/vulkan/radv_physical_device.c
++++ b/src/amd/vulkan/radv_physical_device.c
+@@ -2999,16 +2999,16 @@
+    struct radv_instance *instance = (struct radv_instance *)vk_instance;
+    struct radv_physical_device *pdev = NULL;
+ 
+-   /* PCI identity of the canned device: RX 9070 XT (1002:7550) for gfx1201, otherwise the
+-    * Firebat U6C's Radeon 780M (1002:1900 rev 0xBA, subsystem 8001:2014). */
++   /* PCI identity of the canned device: default RX 7700 XT (1002:747E rev 0xFF, subsystem 1849:5323),
++    * with explicit overrides for navi31_xt, phoenix, and gfx1201. */
+    static char *nodes[DRM_NODE_MAX];
+    static drmPciBusInfo bus_info;
+    static drmPciDeviceInfo device_info = {
+       .vendor_id = 0x1002,
+-      .device_id = 0x1900,
+-      .subvendor_id = 0x8001,
+-      .subdevice_id = 0x2014,
+-      .revision_id = 0xBA,
++      .device_id = 0x747e,
++      .subvendor_id = 0x1849,
++      .subdevice_id = 0x5323,
++      .revision_id = 0xff,
+    };
+    const char *canned = getenv("RADV_DARWIN_CANNED");
+    if (canned && !strcmp(canned, "gfx1201")) {
+@@ -3016,6 +3016,16 @@
+       device_info.subvendor_id = 0x1002;
+       device_info.subdevice_id = 0x0000;
+       device_info.revision_id = 0xC0;
++   } else if (canned && !strcmp(canned, "navi31_xt")) {
++      device_info.device_id = 0x744c;
++      device_info.subvendor_id = 0x1002;
++      device_info.subdevice_id = 0x0000;
++      device_info.revision_id = 0xcc;
++   } else if (canned && !strcmp(canned, "phoenix")) {
++      device_info.device_id = 0x1900;
++      device_info.subvendor_id = 0x8001;
++      device_info.subdevice_id = 0x2014;
++      device_info.revision_id = 0xBA;
+    }
+    drmDevice drm_device = {
+       .nodes = nodes,
+-- 
+2.50.1 (Apple Git-155)
+
