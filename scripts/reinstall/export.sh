@@ -28,7 +28,24 @@ cp "$installed/metaltest" "$p/gpu/"
 # startup script only when it matches the checkout or a known local build.
 boot=phxboot-navi32.sh
 cp "$installed/$boot" "$p/gpu/$boot"
-if ! cmp -s "tools/phxctl/$boot" "$p/gpu/$boot"; then
+plugin=payload/NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver
+candidate=$(shasum -a 256 "$out/$plugin" | cut -d' ' -f1)
+base="$repo/scripts/reinstall/verified.sha256"
+current="$repo/scripts/reinstall/verified-navi32-25G342.sha256"
+previous="$repo/scripts/reinstall/verified-navi32-25G342-7a73636f.sha256"
+pins=$base
+for manifest in "$current" "$previous"; do
+    release=$(awk -v file="$plugin" '$2 == file {print $1}' "$manifest")
+    [[ $release =~ ^[0-9a-f]{64}$ ]] || { echo "Invalid plugin pin in $manifest" >&2; exit 1; }
+    if [[ $candidate == "$release" ]]; then pins=$manifest; break; fi
+done
+if [[ $pins == "$current" ]]; then
+    # The installed HiDPI startup script differs from the development checkout.
+    # Require its independent release pin even when the checkout happens to match.
+    expected=$(awk -v file="payload/gpu/$boot" '$2 == file {print $1}' "$current")
+    [[ $expected == "$(shasum -a 256 "$p/gpu/$boot" | cut -d' ' -f1)" ]] ||
+        { echo "Startup script does not match the verified HiDPI release." >&2; exit 1; }
+elif ! cmp -s "tools/phxctl/$boot" "$p/gpu/$boot"; then
     stable=c5a07f3b5a5568fbf514a6b00a4b41ee6ec2c762dc109463801302aad396caf5
     icon_guard=4b69c962d685afac8d427e5c8f17bad6a856403f84fe7c2634d954fbf7f095bf
     readiness=281c635f5fb6e7ebb890db2510c6108f7a3fa6935044ddb4546c4fead820c14f
@@ -63,15 +80,13 @@ while read -r name hash size; do
     cp "$file" "$p/gpu/fw/navi32/"
 done <tools/firmware/fw.navi32.lock
 
-cp tools/phxctl/local.phxboot.plist.in scripts/reinstall/{restore.sh,verified.sha256} "$out/"
+cp tools/phxctl/local.phxboot.plist.in scripts/reinstall/restore.sh "$out/"
+cp "$pins" "$out/verified.sha256"
 cp docs/REINSTALL.md "$out/README.md"
 cd "$out"
-# The newer stack changes three coupled binaries. Check the whole set
-# together. Plugin-only candidates below still require the original stack.
-plugin=payload/NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver
-candidate=$(shasum -a 256 "$plugin" | cut -d' ' -f1)
-if [[ $candidate == 7a73636fda353dec311090dc2e038aab02702eea78480b2b386057b31381aabe ]]; then
-    cp "$repo/scripts/reinstall/verified-navi32-25G342.sha256" verified.sha256
+# Full releases need the IconServices pin. Earlier plugin-only candidates
+# still require the original accelerator and translator from the base set.
+if [[ $pins != "$base" ]]; then
     grep -Fq "$candidate" "payload/gpu/$boot" || { echo "Startup script lacks this icon driver pin." >&2; exit 1; }
 elif [[ $candidate == 48fdead8e1ce6d432739a4633a9bf36eb71b9571186e5082ff607118b5bb4ac1 ||
       $candidate == 6b80c8033c7ba9179505e6ec40dd6a164de9e115b2ed8ca48366da8d90665dfe ||

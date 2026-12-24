@@ -84,4 +84,22 @@ The new daemon uses `/Library/RX7700XT/gpu` in place of the manual guide's `~/gp
 
 ## Rebuilding a private runtime from the working installation
 
-This step belongs on the working Mac before reinstalling. The supplied archive already contains its output. From a checkout with Command Line Tools installed, run `bash scripts/reinstall/export.sh "$HOME/RX7700XT-Private"` with a new directory outside Git. The exporter follows the protected startup job under `/Library/RX7700XT/gpu` when configured. To export an earlier copy, set `PHX_SOURCE_GPU` explicitly. The 25G342 Navi 32 manifest verifies the accelerator, plugin and translator together with the four shared binaries. The exporter verifies the runtime and firmware hashes and compares the active scripts to the checkout. It also accepts the pinned pre-experiment startup script. The export always copies the installed startup script. A mismatch in the driver or translator stops the export. Keep the last boot-tested kit until a new pair has been verified. It never copies EFI, preferences, logs or caches. The resulting directory can run `bash restore.sh --check` directly.
+On the working Mac, choose a new private folder outside Git. The exporter copies the installed files and checks them against the release pins. It excludes EFI, account preferences, logs, caches and login helpers. Keep the previous verified kit in a separate directory.
+
+```sh
+kit="$HOME/RX7700XT-Private"
+bash scripts/reinstall/export.sh "$kit"
+bash "$kit/restore.sh" --check
+bash tests/mock/reinstall_test.sh "$kit"
+```
+
+The last two commands stage files in temporary directories. They do not install a driver or change the boot configuration. To use a directory export on the clean desktop, start with `bash restore.sh --check` in that copied folder. The extraction commands above apply to an archived kit.
+
+| 25G342 release | Accelerator SHA-256 prefix | Metal SHA-256 prefix | Manifest in this checkout |
+| --- | --- | --- | --- |
+| HiDPI | `2105105c` | `63d72df7` | `verified-navi32-25G342.sha256` |
+| Previous | `08a822d1` | `7a73636f` | `verified-navi32-25G342-7a73636f.sha256` |
+
+The exporter selects a release using the full Metal hash. Both sets check the accelerator, Metal plugin, translator, Radeon library, mesboot, phxctl and metaltest. The HiDPI release also pins the exact startup script (SHA-256 prefix `484a9ffd`) from the verified boot. The exporter follows the configured startup job under `/Library/RX7700XT/gpu`. Setting `PHX_SOURCE_GPU` changes only the source of its support files. The installed graphics binaries must still match the selected release.
+
+Each kit contains its own `verified.sha256`. To roll back the choice of reinstall kit, use the **whole** previous export and run its check before installing. Keep its restore script, manifest and payload together. Changing kits does not downgrade a running installation. If a check fails, stop and keep the last working kit. Do not regenerate release pins from the failing files.

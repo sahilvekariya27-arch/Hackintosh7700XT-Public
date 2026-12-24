@@ -66,8 +66,23 @@ echo "PASS additional files and symlinks rejected"
 # A fresh archive checksum must not bless an accelerator, translator or
 # plugin from another release. Exercise the separate release pins.
 cp SHA256SUMS "$tmp/original.sums"
-for file in payload/VermilionAccel.kext/Contents/MacOS/VermilionAccel \
-            payload/NVMTLDriver.bundle/Contents/MacOS/{NVMTLDriver,libnvmtl_translate.dylib}; do
+plugin=payload/NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver
+boot=payload/gpu/phxboot-navi32.sh
+pins="$repo/scripts/reinstall"
+files=(payload/VermilionAccel.kext/Contents/MacOS/VermilionAccel
+       "$plugin" payload/NVMTLDriver.bundle/Contents/MacOS/libnvmtl_translate.dylib)
+case "$(shasum -a 256 "$plugin" | cut -d' ' -f1)" in
+    63d72df7c919f1253c4ff1f29305d24101bbfd9ea31eb8e995a003ea437e9025)
+        cmp verified.sha256 "$pins/verified-navi32-25G342.sha256"
+        { cut -c67- "$pins/verified.sha256"; echo "$boot"; } >"$tmp/expected"
+        cut -c67- verified.sha256 | cmp - "$tmp/expected"
+        files+=("$boot")
+        echo "PASS verified HiDPI kit covers all seven binaries and the startup script" ;;
+    7a73636fda353dec311090dc2e038aab02702eea78480b2b386057b31381aabe)
+        cmp verified.sha256 "$pins/verified-navi32-25G342-7a73636f.sha256"
+        echo "PASS previous release retains its own pins" ;;
+esac
+for file in "${files[@]}"; do
     cp "$file" "$tmp/saved.binary"
     printf 'changed' >>"$file"
     grep -Fv "  $file" "$tmp/original.sums" >SHA256SUMS
@@ -79,7 +94,7 @@ for file in payload/VermilionAccel.kext/Contents/MacOS/VermilionAccel \
 done
 cp "$tmp/original.sums" SHA256SUMS
 bash restore.sh --check >/dev/null
-echo "PASS mixed graphics binaries rejected even with regenerated archive checksums"
+echo "PASS mismatched release files rejected even with regenerated archive checksums"
 printf '\n' >> "$kit/payload/gpu/phxboot-navi32.sh"
 if bash restore.sh --check >"$tmp/error" 2>&1; then exit 1; fi
 grep -i 'checksum' "$tmp/error"

@@ -41,7 +41,7 @@ These results describe one Intel x86-64 PC with a Navi 32 card (PCI `1002:747e`,
 3. Follow the [build guide](docs/BUILD.md) for the kernel extensions, Metal plugin, translator, patched RADV and tools. Use the [Lenovo HDMI instructions](patches/voodoohda/README.md) only for the tested audio route.
 4. Follow the [manual installation guide](docs/INSTALL.md) in order. Verify Metal with the firmware framebuffer first. Wait for the startup log to reach `done` before restarting or enabling the accelerated desktop.
 
-The [reinstall guide](docs/REINSTALL.md) applies only to a verified private export for the same computer. The export script checks a pinned set of binaries. The 25G342 Navi 32 export verifies its accelerator, Metal plugin and translator as a set. Earlier builds keep their original manifest. Keep a known-good export and leave the checksum checks intact.
+The [reinstall guide](docs/REINSTALL.md) applies only to a verified private export for the same computer. The export script checks a pinned set of binaries. The 25G342 HiDPI export verifies seven binaries and the exact startup script together. The previous Navi 32 release retains its own manifest. Keep a known-good export and leave the checksum checks intact.
 
 ## How the driver fits together
 
