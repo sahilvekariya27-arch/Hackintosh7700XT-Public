@@ -3166,12 +3166,20 @@ static BOOL nvmtl_pixel_sampler_update(NSMutableDictionary *states, NSString *in
       } }
     // The imported texture remains current for partial redraws, blits and CPU readers.
     // Only a complete clear can start in scratch without uploading existing pixels.
+    BOOL candidate = d.colorAttachments[0].loadAction == MTLLoadActionClear;
+#ifdef NVMTL_RX7700_TUNED
+    // A full upload and download cost more than a simple direct redraw. Observe
+    // two expensive passes on this exact display texture before trying it.
+    _wsLoad = _target && _target->_wsQHD && _pass.w == 4608 && _pass.h == 2592 &&
+              d.colorAttachments[0].loadAction == MTLLoadActionLoad &&
+              !getenv("NVMTL_WS_REDRAW_OFF");
+    candidate |= _wsLoad;
+#endif
     if (_target && (_target->_wsQHD || _target->_appTileCandidate) &&
         !_target->_parent && !_resolve && !_visBuf && !_pass.ds && NL == 1 &&
         !_pass.col_level[0] && !_pass.col_layer[0] && !_pass.res[0] &&
         _pass.w == _target->_i.w && _pass.h == _target->_i.h && _pass.colfmt[0] == _target->_i.fmt &&
-        d.colorAttachments[0].loadAction == MTLLoadActionClear &&
-        d.colorAttachments[0].storeAction == MTLStoreActionStore) {
+        candidate && d.colorAttachments[0].storeAction == MTLStoreActionStore) {
         _wsTileEligible = YES;
         for (unsigned i = 1; i < NVMTL_NCOL; ++i) if (_pass.col[i]) _wsTileEligible = NO;
     }
@@ -3180,10 +3188,15 @@ static BOOL nvmtl_pixel_sampler_update(NSMutableDictionary *states, NSString *in
 }
 // One scratch image per live target. The submission holds the original
 // texture, including the scratch allocation, until the GPU has finished the copy.
-// At most four scratch images per process, each no larger than QHD.
+// Four slots per process including app and scanout targets. At most
+// 4608x2592x4 bytes of pixel data per slot. Allocation failure leaves
+// the direct import in use.
 - (void)nvmtlTryDisplayTile {
     NVMTLTexture *t = _target;
     if (!t->_wsQHD && !atomic_load_explicit(&t->_appLayered, memory_order_relaxed)) return;
+#ifdef NVMTL_RX7700_TUNED
+    if (_wsLoad && atomic_load_explicit(&t->_wsHeavyLoads, memory_order_relaxed) < 2) return;
+#endif
     nvk_image *tile;
     @synchronized (nvmtl_surface_sync(t)) {
         if (!t->_wsTileTried) {
@@ -3206,6 +3219,14 @@ static BOOL nvmtl_pixel_sampler_update(NSMutableDictionary *states, NSString *in
     uint32_t w = 0, h = 0;
     if (!tile || nvmtl_vk_cmd_attachment_view_n(&_cb->_c, tile, 0, 0, 0, 1, tile->fmt, 0, &view, &w, &h) ||
         w != _pass.w || h != _pass.h) return;
+#ifdef NVMTL_RX7700_TUNED
+    // Do not assume the previous tiled image still contains the display.
+    // Import the entire pitched surface on this command stream before LOAD.
+    // A refused transfer leaves the original attachment selected.
+    if (_wsLoad && (!t->_hostBuf.buf || nvmtl_vk_cmd_copy_buffer_to_image_layer(
+            &_cb->_c, &t->_hostBuf, 0, (uint32_t)IOSurfaceGetBytesPerRow(t->_surf),
+            tile, 0, 0, w, h, 0))) return;
+#endif
     _wsLinearView = _pass.colview[0];
     _pass.col[0] = tile;
     _pass.colview[0] = view;
@@ -3517,7 +3538,25 @@ static BOOL nvmtl_icon_feedback_target(const char *process, const nvk_image *ima
 // Estimate repeated blending, not actual fragment coverage. Start direct and
 // only retarget a subsequent clear. Ignore small scissors and viewports.
 enum { NVMTL_APP_LAYER_THRESHOLD = 3 };
-static inline void nvmtl_note_app_layer(NVMTLRenderCommandEncoder *e) {
+static inline void nvmtl_note_layer(NVMTLRenderCommandEncoder *e, MTLPrimitiveType type, NSUInteger count) {
+#ifdef NVMTL_RX7700_TUNED
+    // Scissor area is an upper bound, not proof of coverage. Ignore small
+    // clips, geometry batches, fetch passes and non-display attachments.
+    if (e->_wsLoad) {
+        if (!e->_wsTileEligible || !e->_ps->_blendsColor || e->_passFetch ||
+            !((type == MTLPrimitiveTypeTriangle && (count == 3 || count == 6)) ||
+              (type == MTLPrimitiveTypeTriangleStrip && count == 4)) ||
+            (e->_hasVP && (e->_vp[0] || e->_vp[1] || e->_vp[2] != e->_pass.w || e->_vp[3] != e->_pass.h))) return;
+        uint32_t w = e->_pass.w, h = e->_pass.h;
+        const uint32_t area = w * h;
+        if (e->_hasSC) {
+            if (e->_sc[0] > w || e->_sc[1] > h || e->_sc[2] > w - e->_sc[0] || e->_sc[3] > h - e->_sc[1]) return;
+            w = e->_sc[2]; h = e->_sc[3];
+        }
+        if (w * h >= area / 2 && e->_wsBlendPixels < 4 * area) e->_wsBlendPixels += w * h;
+        return;
+    }
+#endif
     if (!e->_wsTileEligible || !e->_target->_appTileCandidate ||
         e->_appLayers >= NVMTL_APP_LAYER_THRESHOLD || !e->_ps->_blendsColor ||
         (e->_hasSC && (e->_sc[0] || e->_sc[1] || e->_sc[2] != e->_pass.w || e->_sc[3] != e->_pass.h)) ||
@@ -3537,7 +3576,7 @@ static inline void nvmtl_note_app_layer(NVMTLRenderCommandEncoder *e) {
     nvtrace("  direct start %lu count %lu instances %lu", (unsigned long)start, (unsigned long)count, (unsigned long)instances);
     if (nvmtl_blit_sim_on() && _ps && [_ps->_fname hasPrefix:@"buffer_image_blit_frag"])
         nvmtl_blit_sim_note(_cb, _vbufAt[1], _vbufOff[1], _fbufAt[9], _fbufOff[9], baseInstance, instances, _target);
-    if (count && instances) nvmtl_note_app_layer(self);
+    if (count && instances) nvmtl_note_layer(self, type, count);
     nvmtl_vk_cmd_draw(&_cb->_c, (uint32_t)start, (uint32_t)count, (uint32_t)instances, (uint32_t)baseInstance);
 }
 - (int)nvmtlVertexInputs {
@@ -3668,6 +3707,14 @@ static inline void nvmtl_note_app_layer(NVMTLRenderCommandEncoder *e) {
     [self nvmtlCloseVisibility];
     if (_begun) nvmtl_vk_cmd_end_render(&_cb->_c);
     if (_begun && _wsUsingTile) [self nvmtlPublishDisplayTile];
+#ifdef NVMTL_RX7700_TUNED
+    if (_target && _target->_wsQHD) {
+        unsigned char next = 0;
+        if (_begun && _wsLoad && _wsTileEligible && _wsBlendPixels >= 4 * _pass.w * _pass.h)
+            next = atomic_load_explicit(&_target->_wsHeavyLoads, memory_order_relaxed) ? 2 : 1;
+        atomic_store_explicit(&_target->_wsHeavyLoads, next, memory_order_relaxed);
+    }
+#endif
     if (_begun && _wsTileEligible && _target->_appTileCandidate)
         atomic_store_explicit(&_target->_appLayered, _appLayers >= NVMTL_APP_LAYER_THRESHOLD, memory_order_relaxed);
     NSMutableDictionary *groups = [NSMutableDictionary new];
@@ -3872,7 +3919,7 @@ static int nvmtl_selfsample_mode(void) {   // 0 off, 1 skip
     if (nvmtl_vk_cmd_set_topology(&_cb->_c, (unsigned)type)) return;
     if ([self nvmtlVertexInputs]) return;
     nvtrace("  indexed count %lu u32 %d off %lu instances %lu baseVertex %ld", (unsigned long)count, it == MTLIndexTypeUInt32, (unsigned long)off, (unsigned long)instances, (long)baseVertex);
-    if (count && instances) nvmtl_note_app_layer(self);
+    if (count && instances) nvmtl_note_layer(self, type, count);
     nvmtl_vk_cmd_draw_indexed(&_cb->_c, &b->_b, off, (uint32_t)count, it == MTLIndexTypeUInt32,
                               (uint32_t)instances, (int32_t)baseVertex, (uint32_t)baseInstance);
 }

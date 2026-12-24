@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 # Run from the desktop of a machine with the Vermilion stack installed.
 # Builds and removes its own offscreen test bundle. No live rule changes.
+# QHD_FRAMES=1 HIDPI_FRAMES=1 includes the four larger backing sizes.
 set -euo pipefail
 umask 077
 root=$(cd "$(dirname "$0")/../.." && pwd)
@@ -18,11 +19,15 @@ cp -R /Library/GPUBundles/NVMTLDriver.bundle "$bundle"
 export VERMILION_OUT="$bundle/Contents/MacOS"
 export VULKAN_HEADERS=${VULKAN_HEADERS:-"$root/deps/mesa/include"}
 
-xcrun clang -O2 -fobjc-arc -framework Foundation -framework Metal -framework IOSurface \
+xcrun clang -O2 -fobjc-arc -framework Foundation -framework Metal -framework IOKit -framework IOSurface \
   "$root/tests/plugin/test_compositor_waits.m" -o "$tmp/probe"
 export NVMTL_LOG_PATH="$tmp/metal.log" MESA_SHADER_CACHE_DIR="$tmp/mesa" NVMTL_AIRCACHE="$tmp/air"
 mkdir "$MESA_SHADER_CACHE_DIR" "$NVMTL_AIRCACHE"
 export NVMTL_ENABLE=1 NVMTL_ASYNC_COMMIT=1
+unset NVMTL_TEST_REDRAW
+case " ${PLUGIN_DEFS:-} " in
+    *" -DNVMTL_RX7700_TUNED "*) export NVMTL_TEST_REDRAW=1 ;;
+esac
 unset NVMTL_WS_WAIT_COMPLETION NVMTL_DEBUG_WAIT_EACH NVMTL_WS_SCANOUT_TILED NVMTL_WS_SCANOUT_VRAM
 build_probe_driver() {
     /bin/sh "$tmp/scripts/build/plugin.sh" >"$tmp/build.log" 2>&1 || { tail -80 "$tmp/build.log"; exit 1; }
@@ -44,14 +49,14 @@ probe_wait app
 probe_wait shared
 probe_wait direct
 if [[ "${QHD_FRAMES:-0}" == 1 ]]; then
-    xcrun clang -O2 -fobjc-arc -framework Foundation -framework Metal -framework IOSurface \
+    xcrun clang -O2 -fobjc-arc -framework Foundation -framework Metal -framework IOKit -framework IOSurface \
       "$root/tests/plugin/test_qhd_frames.m" -o "$tmp/frames"
     for mode in 0 1; do
         if ! NVMTL_APP_TILING=$mode "$tmp/frames" "$VERMILION_OUT/NVMTLDriver" app >"$tmp/app-$mode.log" 2>&1; then
             tail -10 "$tmp/app-$mode.log" >&2
             exit 1
         fi
-        grep -E '^(QHD |APP PASS)' "$tmp/app-$mode.log"
+        grep -E '^(QHD |late frame=|cadence |APP PASS)' "$tmp/app-$mode.log"
     done
 fi
 
@@ -117,6 +122,18 @@ if [[ "${QHD_FRAMES:-0}" == 1 ]]; then
             exit 1
         fi
         grep '^QHD ' "$tmp/qhd-$mode.log"
+        if [[ "${HIDPI_FRAMES:-0}" == 1 ]]; then
+            for size in 3414x1920 3840x2160 4096x2304 4608x2592; do
+                log="$tmp/qhd-$mode-$size.log"
+                if ! NVMTL_WS_QHD=$mode NVMTL_TEST_BACKING=$size \
+                    "$tmp/frames" "$VERMILION_OUT/NVMTLDriver" >"$log" 2>&1; then
+                    tail -12 "$log" >&2
+                    exit 1
+                fi
+                echo "Backing $size"
+                grep '^QHD ' "$log"
+            done
+        fi
     done
 fi
 export NVMTL_WS_WAIT_COMPLETION=1

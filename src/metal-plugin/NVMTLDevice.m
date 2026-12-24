@@ -22,6 +22,7 @@
 #include <time.h>
 #include "nvmtl_sample_positions.h"
 #include "nvmtl_log_failure.h"
+#include "nvmtl_firefox.h"
 #include <sys/sysctl.h>
 #ifndef NVMTL_RELEASE
 #define NVMTL_RELEASE 0
@@ -80,6 +81,18 @@ static int nvlog_dropped(const char *fmt, uint64_t *rep) {
     if (n % NVLOG_EVERY == 0) { *rep = n; return 0; }
     return 1;
 }
+// The per-user IconServices sandbox grants private cache and temporary
+// directories. Probing the usual shared locations triggers a denial at login.
+static BOOL nvmtl_icon_agent(void) {
+    static BOOL agent;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *name = getprogname();
+        agent = name && !strcmp(name, "iconservicesagent") &&
+                geteuid() >= 501 && getuid() == geteuid() && !issetugid();
+    });
+    return agent;
+}
 const char *nvmtl_log_path(void) {
 #if NVMTL_RELEASE
     return "/private/tmp/nvmtl-off.log";
@@ -90,9 +103,10 @@ const char *nvmtl_log_path(void) {
     if (requested && *requested) return requested;
     static char path[1024]; static dispatch_once_t once;
     dispatch_once(&once, ^{
-        FILE *f = fopen("/tmp/nvmtl.log", "a");
+        const char *t = getenv("TMPDIR");
+        FILE *f = nvmtl_icon_agent() && t && *t == '/' ? NULL : fopen("/tmp/nvmtl.log", "a");
         if (f) { fclose(f); snprintf(path, sizeof path, "/tmp/nvmtl.log"); }
-        else { const char *t = getenv("TMPDIR"); snprintf(path, sizeof path, "%s/nvmtl.log", (t && *t) ? t : "/private/tmp"); }
+        else snprintf(path, sizeof path, "%s/nvmtl.log", (t && *t) ? t : "/private/tmp");
     });
     return path;
 }
@@ -1040,7 +1054,12 @@ static void nvmtl_busy_wait(IOSurfaceRef surf, NSUInteger plane)
 }
 // Classify once at import. Dimensions alone also match screenshots and full-screen app windows.
 static BOOL nvmtl_ws_qhd_scanout(IOSurfaceRef surf, uint32_t w, uint32_t h, MTLPixelFormat fmt) {
-    if (!surf || w != 2560 || h != 1440 || IOSurfaceGetWidth(surf) != w || IOSurfaceGetHeight(surf) != h ||
+    // CoreDisplay imports the backing pixels, not the workspace size or
+    // the HDMI timing. Keep the exact pairs in step with phxhidpi::modes.
+    const BOOL backing = (w == 2560 && h == 1440) || (w == 3414 && h == 1920) ||
+                         (w == 3840 && h == 2160) || (w == 4096 && h == 2304) ||
+                         (w == 4608 && h == 2592);
+    if (!surf || !backing || IOSurfaceGetWidth(surf) != w || IOSurfaceGetHeight(surf) != h ||
         IOSurfaceGetPlaneCount(surf) || IOSurfaceGetBytesPerElement(surf) != 4 ||
         !getprogname() || strcmp(getprogname(), "WindowServer") ||
         nvmtl_vk_vendor() != 0x1002 || !strstr(nvmtl_vk_device_name(), "RX 7700 XT")) return NO;
@@ -1059,7 +1078,14 @@ static BOOL nvmtl_ws_qhd_scanout(IOSurfaceRef surf, uint32_t w, uint32_t h, MTLP
 // Large, directly imported app windows can pay for a PCIe read and write on
 // every layer. Never give them display scheduling or change capture surfaces.
 static BOOL nvmtl_app_tile_candidate(IOSurfaceRef surf, NSUInteger w, NSUInteger h, MTLTextureDescriptor *d) {
-    if (!surf || w > 2560 || h > 1440 || w * h < 1280u * 720u ||
+    // At 2304 x 1296 HiDPI the app can back a single fullscreen layer
+    // with 4608 x 2592 pixels. Keep the bound on all other imports. The
+    // encoder still requires a previous layered clear on this very target.
+    BOOL withinLimit = w <= 2560 && h <= 1440;
+#ifdef NVMTL_RX7700_TUNED
+    withinLimit |= w == 4608 && h == 2592;
+#endif
+    if (!surf || !withinLimit || w * h < 1280u * 720u ||
         d.textureType != MTLTextureType2D || d.sampleCount != 1 || d.mipmapLevelCount != 1 ||
         !(d.usage & MTLTextureUsageRenderTarget) || (d.usage & MTLTextureUsageShaderWrite) ||
         (d.pixelFormat != MTLPixelFormatBGRA8Unorm && d.pixelFormat != MTLPixelFormatBGRA8Unorm_sRGB) ||
@@ -1246,7 +1272,13 @@ static void nvmtl_surface_keep(id dev, NSData *key, NVMTLTexture *t) {
     // surface in WindowServer until VRAM was gone (overnight 2026-10-26).
     // (a bag without callbacks: counting must not retain the surfaces it counts)
     CFMutableBagRef held = CFBagCreateMutable(NULL, 0, NULL);
-    for (NVMTLTexture *b in keep.allValues) if (b->_surf) CFBagAddValue(held, b->_surf);
+    // An autoreleased allValues snapshot pins evicted textures and their
+    // display tiles until the caller drains its pool. Count in place so the
+    // next window can reuse the capacity as soon as the last owner lets go.
+    [keep enumerateKeysAndObjectsUsingBlock:^(NSData *key_, NVMTLTexture *b, BOOL *stop) {
+        (void)key_; (void)stop;
+        if (b->_surf) CFBagAddValue(held, b->_surf);
+    }];
     // One pass over the entries, no lookup per key: under @synchronized(device) on WindowServer's main thread this ran
     // for every new surface wrapper (Safari full-screen hitch).
     NSMutableArray *gone = [NSMutableArray new];
@@ -1500,7 +1532,19 @@ static void nvmtl_stitch_dump(const char *what, NSString *dag, NSArray *fns, id 
     NSMutableArray *subbed = [NSMutableArray arrayWithCapacity:fns.count];
     NSUInteger swapped = 0;
     for (id f in fns) {
-        if (![f isKindOfClass:[NVMTLFunction class]]) { [subbed addObject:f]; continue; }
+        if (![f isKindOfClass:[NVMTLFunction class]]) {
+            // A second driver image owns its own wrapper class and library
+            // layout. It has no Apple compiler bitcode offsets. Never cast
+            // it locally or pass it through as an Apple Metal function.
+            for (Class cls = object_getClass(f); cls; cls = class_getSuperclass(cls)) {
+                const char *name = class_getName(cls);
+                const size_t len = strlen(name), suffix = sizeof("NVMTLFunction") - 1;
+                if (len >= suffix && !strcmp(name + len - suffix, "NVMTLFunction"))
+                    return nvmtl_fail(err, @"Metal stitching cannot mix functions from different NVMTL driver images");
+            }
+            [subbed addObject:f];
+            continue;
+        }
         NVMTLFunction *ours = (NVMTLFunction *)f;
         NSString *fname = ours->_fname ?: @"";
         id<MTLLibrary> twin = [self nvmtlAppleTwinOf:(NVMTLLibrary *)ours->_lib];

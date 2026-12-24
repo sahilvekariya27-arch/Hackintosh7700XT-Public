@@ -42,6 +42,24 @@ static void               nvAccelWriteStamp(int index, unsigned int value);
 #include <libkern/c++/OSSymbol.h>
 #include "nvrm_vram_abi.h"
 #include "phxbootframe.h"
+#include "phxhidpi_row.h"
+#ifdef PHX_LENOVO_HIDPI
+// No allocations or changing coefficients in the display transaction.
+// Publish the completed filters once, even if a head is later detached.
+static phxhidpi::Plan gQhdPlans[phxhidpi::count-1];
+static uint32_t gQhdFilterState;
+bool phxPrepareQhdFilters() {
+    unsigned a=1,b,c,d;
+    __asm__ volatile("cpuid" : "+a"(a),"=b"(b),"=c"(c),"=d"(d));
+    if (!(c & (1u << 9))) return false; // SSSE3
+    uint32_t empty = 0;
+    if (!__atomic_compare_exchange_n(&gQhdFilterState,&empty,1,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))
+        return empty == 2;
+    for (unsigned i=1; i<phxhidpi::count; ++i) gQhdPlans[i-1].init(phxhidpi::modes[i]);
+    __atomic_store_n(&gQhdFilterState,2u,__ATOMIC_RELEASE);
+    return true;
+}
+#endif
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/graphics/IOFramebuffer.h>   // IOFramebuffer, IOFBInterruptProc, kIOFBVBLInterruptType -- for the forced VBL register
 extern "C" void _ZN18IOAccelDisplayPipe18signalVBLInterruptEPv(void *pipe);   // the family's 'vbl ' proc; vblFire calls it each tick
@@ -912,6 +930,9 @@ IOAccelMemory *NVDisplayPipe::initFramebufferResource(unsigned int index, IOAcce
     struct NVRMVramRequest r;
     for (unsigned i = 0; i < sizeof r; i++) ((volatile unsigned char *)&r)[i] = 0;
     r.version = NVRM_VRAM_ABI_VERSION;
+#ifdef PHX_LENOVO_HIDPI
+    r.flags = phxhidpi::desktopRequest;
+#endif
     IOReturn ret = a->askFramebufferForScanout(&r, fb);
     if (ret == kIOReturnSuccess && r.kva && !r.phys) {
         // Another GPU's panel (NMIntelFB on a laptop without a MUX): its scanout is Intel memory with a CPU mapping and
@@ -1435,6 +1456,10 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
     if (ret != kIOReturnSuccess || !q.kva || q.pitch < 4 || !q.height) NVIOP_FAIL(kIOReturnNotReady, "framebuffer would not describe its scanout (0x%x kva %p pitch %u)", (unsigned)ret, q.kva, q.pitch);
     // rotation S1: a head turned to portrait (PhxAMDFB names the angle in q.flags) takes the portrait frame, rotated below
     const int rotA = phxrot::replyAngle(q.flags), rotK = phxrot::copyKind(rotA, w, h, q.width, q.height, phxRotOpt180());
+#ifdef PHX_LENOVO_HIDPI
+    const auto *backing = phxhidpi::source(q.flags,head,w,h,q.width,q.height);
+    if (!backing)
+#endif
     if (rotK < 0) {
         if (rotA) phxRotRefused();
         NVIOP_FAIL(kIOReturnBadArgument, "source %ux%u is not the scanout's %ux%u (angle %d)", w, h, q.width, q.height, rotA);
@@ -1484,6 +1509,17 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
     // DRAM under it, in stripes (2026-10-20). Through the BAR (uncached) they behave as plain stores.
     const bool wide = ((((uintptr_t)src | (uintptr_t)d) & 7) == 0) && !(spr & 1) && !(dpr & 1);
     const bool sse = gIopSse && ((((uintptr_t)src | (uintptr_t)d) & 15) == 0) && !(spr & 3) && !(dpr & 3);
+#ifdef PHX_LENOVO_HIDPI
+    if (backing) {
+        // Source mapping was checked against pitch*h above. q describes
+        // only the physical buffer, even if the desktop is 4608x2592.
+        const unsigned idx = (unsigned)(backing - phxhidpi::modes);
+        if (__atomic_load_n(&gQhdFilterState,__ATOMIC_ACQUIRE) != 2 || !idx || idx >= phxhidpi::count ||
+            !phxhidpi::copy(gQhdPlans[idx-1],*backing,(const void *)src,pitch,(uint64_t)pitch*h,
+                            q.kva,q.pitch,q.actualSize,l10r))
+            NVIOP_FAIL(kIOReturnBadArgument, "invalid HiDPI backing %u x %u",w,h);
+    } else
+#endif
     if (rotK == 1) phxRotCopy((const void *)src, pitch, w, h, (void *)(uintptr_t)d, q.pitch, rotA, l10r, gIopSse != 0);
     else for (unsigned y = 0; y < h; y++) {
         const volatile unsigned int *sp = src + (unsigned long)y * spr;

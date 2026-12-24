@@ -2,7 +2,7 @@
 // Optional Tahoe integration test. Run in a fresh process for each size.
 // xcrun clang -O2 -fobjc-arc tests/plugin/test_icon_order.m -framework AppKit \
 //   -framework Metal -o /tmp/test_icon_order
-// /tmp/test_icon_order /path/to/NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver 128
+// /tmp/test_icon_order /Library/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver 128
 #import <AppKit/AppKit.h>
 #import <Metal/Metal.h>
 #import <objc/runtime.h>
@@ -60,8 +60,10 @@ static int exercise(NSString *driver, int size, NSString *dir) {
     setenv("NVMTL_LOG_PATH", [dir stringByAppendingPathComponent:@"test.log"].fileSystemRepresentation, 1);
     setenv("NVMTL_AIRCACHE", [dir stringByAppendingPathComponent:@"aircache"].fileSystemRepresentation, 1);
     setenv("MESA_SHADER_CACHE_DIR", [dir stringByAppendingPathComponent:@"mesa"].fileSystemRepresentation, 1);
-    if (!dlopen(driver.fileSystemRepresentation, RTLD_NOW | RTLD_LOCAL)) {
-        fprintf(stderr, "%s\n", dlerror());
+    // IconServices always enumerates the installed device. Refuse a
+    // staged path before registering any duplicate Objective-C classes.
+    if (![driver isEqualToString:@"/Library/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver"]) {
+        fprintf(stderr, "IconServices requires the installed plugin. Staged path refused.\n");
         return 2;
     }
     for (NSString *name in @[@"IconFoundation", @"IconRendering", @"IconServices"]) {

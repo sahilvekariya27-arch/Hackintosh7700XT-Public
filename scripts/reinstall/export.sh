@@ -11,6 +11,14 @@ out=$(cd "$1" && pwd -P)
 case "$out/" in "$repo/"*) echo "Choose a private directory outside the repository." >&2; exit 1;; esac
 cd "$repo"
 installed=${PHX_SOURCE_GPU:-"$HOME/gpu"}
+# Follow the configured job after migration. An explicit source still wins
+# for offline exports of a previous boot.
+if [[ -z ${PHX_SOURCE_GPU:-} && -f /Library/LaunchDaemons/local.phxboot.plist ]]; then
+    configured=$(plutil -extract ProgramArguments.1 raw -o - /Library/LaunchDaemons/local.phxboot.plist)
+    if [[ $configured == /Library/RX7700XT/gpu/phxboot-navi32.sh ]]; then
+        installed=/Library/RX7700XT/gpu
+    fi
+fi
 p="$out/payload"
 mkdir -p "$p/gpu/phxctl" "$p/gpu/fw/navi32"
 cp -R /Library/Extensions/VermilionAccel.kext /Library/GPUBundles/NVMTLDriver.bundle "$p/"
@@ -28,7 +36,10 @@ if ! cmp -s "tools/phxctl/$boot" "$p/gpu/$boot"; then
     rebind=71bbb29d30c27603ee33c1dded55545e266e65421f102a0d4f53244da108ca3b
     compositor=8cb06e77440d7bec1be87e675700bee5b6293f4eb7539cdb36dec9c190f9cec7
     lowering=e63a0c4b4611356b67d0e1184bc1a1044ba820af1cd74495ce40f8fdf428b2bb
+    logo_auto=f5478601a7bcff81b53c6dbc2a34b8136384aeb131936a6a8acbe4d4149a1b6e
+    report_watch=e4f5f645fe1364b7eba75bfcb864e2d98218995360b62cb5fa56a80fd833f708
     case "$(shasum -a 256 "$p/gpu/$boot" | cut -d' ' -f1)" in
+        "$logo_auto"|"$report_watch") echo "Exporting the installed startup script with automatic logo protection support." ;;
         "$stable") echo "Exporting the boot-tested startup script instead of the experimental checkout." ;;
         "$icon_guard") echo "Exporting the startup script with the IconServices plugin check." ;;
         "$compositor"|"$lowering") echo "Exporting the startup script with verified IconServices builds." ;;
@@ -55,11 +66,14 @@ done <tools/firmware/fw.navi32.lock
 cp tools/phxctl/local.phxboot.plist.in scripts/reinstall/{restore.sh,verified.sha256} "$out/"
 cp docs/REINSTALL.md "$out/README.md"
 cd "$out"
-# Keep the boot-tested manifest as the default. The tested plugins share
-# the translator and every other pin with the boot-tested release.
+# The newer stack changes three coupled binaries. Check the whole set
+# together. Plugin-only candidates below still require the original stack.
 plugin=payload/NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver
 candidate=$(shasum -a 256 "$plugin" | cut -d' ' -f1)
-if [[ $candidate == 48fdead8e1ce6d432739a4633a9bf36eb71b9571186e5082ff607118b5bb4ac1 ||
+if [[ $candidate == 7a73636fda353dec311090dc2e038aab02702eea78480b2b386057b31381aabe ]]; then
+    cp "$repo/scripts/reinstall/verified-navi32-25G342.sha256" verified.sha256
+    grep -Fq "$candidate" "payload/gpu/$boot" || { echo "Startup script lacks this icon driver pin." >&2; exit 1; }
+elif [[ $candidate == 48fdead8e1ce6d432739a4633a9bf36eb71b9571186e5082ff607118b5bb4ac1 ||
       $candidate == 6b80c8033c7ba9179505e6ec40dd6a164de9e115b2ed8ca48366da8d90665dfe ||
       $candidate == e504549cd0f0e6ab9a7badaab0d6d3a1aff9055c45378169f726bbb441d81ca5 ||
       $candidate == fa121874296d6755476180a0b6d72e76f482f954a288ec3884ca144b6c30c4d0 ||

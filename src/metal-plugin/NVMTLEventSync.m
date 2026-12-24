@@ -881,6 +881,18 @@ static void nvmtl_gsub_ahead_pass1(void) {
     // the commit's kernel marks can wait for the accelerator lock, so they go in outside the class lock (see
     // nvmtl_ws_mark_pending). This command buffer is committed and holds its queue reservation, but nothing submits it
     // (_commitMarking stops the submit-ahead pass) or completes it (it is not pending yet) before its marks are in.
+#if defined(NVMTL_RX_TIMELINE)
+    const uint64_t commitNS = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    for (NVMTLSubmissionPart *part in _parts) {
+        if (![part isKindOfClass:[NVMTLSubmissionPart class]]) continue;
+        nvmtl_rx_record *r = &part->commands.rx_trace;
+        r->commit = commitNS;
+        for (NVMTLTexture *t in part->surfaces) if (t->_surf) {
+            uint32_t sid = IOSurfaceGetID(t->_surf);
+            r->surface = !r->surface || r->surface == sid ? sid : UINT32_MAX;
+        }
+    }
+#endif
     nvmtl_ws_mark_pending(self);
     @synchronized ([NVMTLCommandBuffer class]) {
         _commitMarking = NO;

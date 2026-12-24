@@ -33,7 +33,7 @@ static BOOL nvmtl_use_app_render_cache(size_t size) {
         char path[PATH_MAX];
         uint32_t len = sizeof path;
         desktop = !getenv("NVMTL_APP_LOWER_OFF") && !getenv("NVMTL_SPVCACHE_OFF") &&
-                  !_NSGetExecutablePath(path, &len) && nvmtl_desktop_executable(path);
+                  (nvmtl_firefox_gpu() || (!_NSGetExecutablePath(path, &len) && nvmtl_desktop_executable(path)));
     });
     return desktop && geteuid() >= 501 && getuid() == geteuid() && !issetugid();
 }
@@ -116,6 +116,6 @@ static void nvmtl_ws_lower_store(NSString *path, const uint8_t key[32], const vo
     nvmtl_ws_lower_digest(key, bytes, size, digest);
     NSMutableData *record = [NSMutableData dataWithBytes:digest length:sizeof digest];
     [record appendBytes:bytes length:size];
-    if ([record writeToFile:path atomically:YES])
+    if (nvmtl_shader_cache_write(record, path, NULL))
         atomic_fetch_add_explicit(&gSpvAdded, record.length, memory_order_relaxed);
 }

@@ -6,6 +6,7 @@
 #import <Metal/Metal.h>
 #import <IOSurface/IOSurface.h>
 #import <objc/runtime.h>
+#import "nvmtl_private_device.h"
 #include <dlfcn.h>
 #include <unistd.h>
 #define CHECK(x) do { if (!(x)) { fprintf(stderr,"FAIL line %d: %s\n",__LINE__,#x); _exit(1); } } while (0)
@@ -114,7 +115,7 @@ int main(int argc,char **argv) {
         BOOL direct=!strcmp(argv[2],"direct");
         CHECK(app || shared || direct || !strcmp(argv[2],"schedule") || !strcmp(argv[2],"fallback") || !strcmp(argv[2],"capture"));
         CHECK(dlopen(argv[1],RTLD_NOW|RTLD_LOCAL));
-        id<MTLDevice> d=MTLCreateSystemDefaultDevice();
+        id<MTLDevice> d=rx_private_device(argv[1]);
         CHECK(d && !strcmp(class_getImageName([d class]),argv[1]));
         CHECK(!strcmp(class_getImageName(NSClassFromString(@"NVMTLCommandBuffer")),argv[1]));
         Target target=shared ? SharedTarget : direct ? DirectTarget : DefaultTarget;

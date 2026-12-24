@@ -69,6 +69,21 @@ wsp_restore(){ ls "$WSPSTASH"/* >/dev/null 2>&1 || return 0
   echo "wsprefs: $(date '+%T') restored $n set(s) ($1)"
   rm -f "$cur" "$cur.done"; sync; }
 # the WindowServer pid (the first one is up since boot; a change before the restart = it died, usually with no .ips)
+# Compare report names. Diagnostics rotation can remove one old report for
+# each new crash. Never interpret a failed directory read as an empty baseline.
+# Bash 3.2 dynamic scope: each watch owns its seen set and per-poll delta.
+ws_reports(){
+  local f
+  ws_new=0
+  [ -r "$DR" ] && [ -x "$DR" ] || return 0
+  for f in "$DR"/WindowServer[-_]*.ips; do
+    [ -f "$f" ] && [ ! -L "$f" ] || continue
+    [[ "$f" != *'|'* && "$ws_seen" != *"|$f|"* ]] || continue
+    ws_seen="$ws_seen$f|"
+    ws_new=$((ws_new+1))
+  done
+}
+
 wspid(){ pgrep -x WindowServer 2>/dev/null | head -1; }
 # head 0's offer gate (PhxAccel phxoffer.h): 0 = only the lit mode offered, 1 = every mode, "" = no such oid.
 # PhxAMDFB registers debug.phxfb0_offer at the END of its start (the gate itself is decided before IOFramebuffer::start),
@@ -753,6 +768,11 @@ if [ $DESK = 1 ]; then
     case "$(/usr/bin/shasum -a 256 "$icon_plugin" 2>/dev/null | cut -d' ' -f1)" in
       6b80c8033c7ba9179505e6ec40dd6a164de9e115b2ed8ca48366da8d90665dfe|\
       e504549cd0f0e6ab9a7badaab0d6d3a1aff9055c45378169f726bbb441d81ca5|\
+      63d72df7c919f1253c4ff1f29305d24101bbfd9ea31eb8e995a003ea437e9025|\
+      50e985afb82c5e29d34686d1f49fa9ddb27b48ac6a864ee59c59e9feb90361a5|\
+      cef96079ab48aa7f8912760067a9dd30aba54b856e4a3926179830b360e23f06|\
+      80a50de6bdbc9a4d1252616d09bf9a5c86b9af6ac714861d9b96f563bbd6dcff|\
+      6ff2aa3b38d018c1603619c8be59e2c8627e36640e1564ab033ee84dd765a8f9|\
       7a73636fda353dec311090dc2e038aab02702eea78480b2b386057b31381aabe|\
       0104fd37e78392f0d3eab2012947dc80acabc5ac336bf3c1936acb0d942b34bb|\
       6f2be916467753e0d28042221ab1b8ea6b4894c39b1aaa190e21b71b61fff0e1|\
@@ -902,13 +922,14 @@ if [ $DESK = 1 ]; then
       fi
     fi
   fi
-  before=$(ls "$DR" 2>/dev/null | grep -c '^WindowServer[-_]')   # baseline AFTER the clean restart: earlier crashes don't count
+  ws_seen='|'; ws_reports; before=$ws_new; ws_total=0  # Start after the intentional restart.
   # 11-03: a WindowServer crash often writes NO .ips (12 corpses, 0 files), so a WindowServer
   # pid change also counts (0 users here: no logout restarts it); the verdict uses the larger of the two counts
   wsr=$(wspid); died=0
   watch_sec=${PHXBOOT_WATCH_SEC:-20}
   echo "watching ${watch_sec}s for crashes with Metal ready (baseline $before .ips, WindowServer pid ${wsr:-none})..."
-  for ((t=0;t<watch_sec;t+=5)); do nap 5; n=$(( $(ls "$DR" 2>/dev/null | grep -c '^WindowServer[-_]') - before ))
+  for ((t=0;t<watch_sec;t+=5)); do nap 5
+    ws_reports; ws_total=$((ws_total+ws_new)); n=$ws_total
     p=$(wspid); if [ -n "$p" ] && [ "$p" != "$wsr" ]; then died=$((died+1)); echo "watch: WindowServer pid ${wsr:-none} -> $p at $(date '+%T') (a silent crash counts too)"; wsr=$p; fi
     [ $died -gt $n ] && n=$died
     [ $n -ge 3 ] && { gpu_dump "WindowServer crashed/hung $n times"; m2_fail "WindowServer crashed/hung $n times after the clean restart"; }; done
@@ -1000,29 +1021,41 @@ b15_boot(){
 
 # 11-03: a WindowServer pid change counts as a crash only with the kernel's "WindowServer[pid] Corpse allowed" line for the
 # old pid (a logout also restarts WindowServer, cleanly); .ips files alone missed silent crashes
-watch_hangs(){ local base n now first=0 wsp p c silent=0 it=0
-  base=$(ls "$DR" 2>/dev/null | grep -c '^WindowServer-.*\.ips$'); wsp=$(wspid)
+watch_hangs(){
+  local ws_seen='|' ws_new n now wsp p c corpse it=0 last_report="" last_corpse=""
+  ws_reports; wsp=$(wspid)
   while nap 15; do
     it=$((it+1)); [ -n "${PHXBOOT_WATCH_MAX:-}" ] && [ $it -gt "$PHXBOOT_WATCH_MAX" ] && return 0
     dpwatch_check   # 11-03 S3: the DP stream watcher's new STUCK / recovery / fix events into this log
-    p=$(wspid)
+    corpse=0; p=$(wspid)
     if [ -n "$p" ] && [ -n "$wsp" ] && [ "$p" != "$wsp" ]; then
       c=$("$LOGCMD" show --last 60s --style compact --predicate 'eventMessage CONTAINS "Corpse"' 2>/dev/null | grep -c "WindowServer\[$wsp\] Corpse")
-      if [ "${c:-0}" -gt 0 ]; then silent=$((silent+1)); echo "$(date '+%F %T') WindowServer pid $wsp crashed (kernel corpse; now pid $p)"
+      if [ "${c:-0}" -gt 0 ]; then corpse=1; echo "$(date '+%F %T') WindowServer pid $wsp crashed (kernel corpse; now pid $p)"
       else echo "$(date '+%F %T') WindowServer pid $wsp -> $p with no kernel corpse (a logout or a clean restart): not counted"; fi
     fi; [ -n "$p" ] && wsp=$p
-    n=$(( $(ls "$DR" 2>/dev/null | grep -c '^WindowServer-.*\.ips$') - base )); [ $silent -gt $n ] && n=$silent
-    n=$((n+base)); [ $n -gt $base ] || continue
-    now=$(date +%s); [ $first = 0 ] && first=$now
-    if [ $((n-base)) -ge 2 ]; then
-      echo "$(date '+%F %T') WindowServer hung $((n-base))x on GPU: reverting to GOP"
+    ws_reports
+    [ "$ws_new" -gt 0 ] || [ "$corpse" = 1 ] || continue
+    now=$(date +%s) || continue
+    case "$now" in ''|*[!0-9]*) continue;; esac
+    # Test each source against its own last event, before deciding to
+    # restart. An .ips and a delayed corpse can describe the same crash.
+    n=$ws_new
+    if [ "$ws_new" -gt 0 ]; then
+      if [ -n "$last_report" ] && [ "$now" -ge "$last_report" ] && [ $((now-last_report)) -le 300 ]; then n=$((n+1)); fi
+      last_report=$now
+    fi
+    if [ "$corpse" = 1 ]; then
+      if [ -n "$last_corpse" ] && [ "$now" -ge "$last_corpse" ] && [ $((now-last_corpse)) -le 300 ] && [ "$n" -lt 2 ]; then n=2; fi
+      last_corpse=$now
+    fi
+    if [ "$n" -ge 2 ]; then
+      echo "$(date '+%F %T') WindowServer hung ${n}x on GPU: reverting to GOP"
       # Cancel the saved request before touching a possibly hung GPU for diagnostics.
       touch "$FAILF"; nvram -d phxfb-boot; cancel_rearm; rm -f "$DESKTOP"
       [ "$boot_frame_auto" = 1 ] && rmdir "$boot_frame_dir" 2>/dev/null
       sync
-      b21_on "revert to GOP after the hangs"; gpu_dump "WindowServer hung $((n-base))x"
+      b21_on "revert to GOP after the hangs"; gpu_dump "WindowServer hung ${n}x"
       shutdown -r now; return
     fi
-    [ $((now-first)) -gt 300 ] && { base=$(ls "$DR" 2>/dev/null | grep -c '^WindowServer-.*\.ips$'); silent=0; first=0; }
   done; }
 [ "${PHXBOOT_NO_WATCH:-0}" = 1 ] || { [ $DESK = 1 ] && watch_hangs; }

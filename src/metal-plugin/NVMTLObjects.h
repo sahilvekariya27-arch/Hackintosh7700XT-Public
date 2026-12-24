@@ -53,6 +53,9 @@ static inline void *nvmtl_buf_cpu(NVMTLBuffer *b) { nvmtl_buf_settle(b); return 
   BOOL _wsQHD;       // direct, single-plane CoreDisplay import on the RX 7700 XT
   BOOL _appTileCandidate;
   _Atomic unsigned char _appLayered;  // last full clear pass, a performance hint only
+#ifdef NVMTL_RX7700_TUNED
+  _Atomic unsigned char _wsHeavyLoads; // prediction only, never pixel ownership
+#endif
   BOOL _wsTileTried;
   nvk_image *_wsTile; // scratch only. The imported image remains authoritative between render passes.
   BOOL _stex;
@@ -210,6 +213,10 @@ uint32_t nvmtl_geoms_from_descriptor(id desc, nvmtl_geom *out, uint32_t max, int
   @public NVMTLCommandBuffer *_cb; NVMTLTexture *_target; float _clear[4]; BOOL _begun;
   BOOL _wsTileEligible, _wsUsingTile;
   unsigned char _appLayers;
+#ifdef NVMTL_RX7700_TUNED
+  BOOL _wsLoad;
+  uint32_t _wsBlendPixels;
+#endif
   void *_wsLinearView;
   NVMTLTexture *_resolve; uint32_t _passSamples; BOOL _passFetch;
   int _cull; uint32_t _passFmt; int _passDepth;

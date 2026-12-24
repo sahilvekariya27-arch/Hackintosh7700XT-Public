@@ -75,6 +75,59 @@ static void checkFramePacing(const phxhead::HeadMode &mode) {
     assert(phxhead::refineQhdRefresh(other, fast, noRead) == fast);
     puts("PASS QHD whole-frame timing, counter wrap, wrong rates and interrupted samples");
 }
+static void checkDesktopTiming(const phxhead::HeadMode &mode) {
+    using namespace phxhead;
+    assert(lenovoQhdTiming(mode, 100000, edid, sizeof edid));
+    assert(!lenovoQhdTiming(mode, 60000, edid, sizeof edid));
+    assert(!lenovoQhdTiming(mode, 104467, edid, sizeof edid));
+    assert(!lenovoQhdTiming(mode, 100000, nullptr, 256));
+    assert(!lenovoQhdTiming(mode, 100000, edid, 127));
+    for (unsigned i = 8; i <= 11; ++i) {
+        uint8_t other[256]; memcpy(other, edid, sizeof other); other[i] ^= 1;
+        assert(!lenovoQhdTiming(mode, 100000, other, sizeof other));
+    }
+    for (auto field : {&HeadMode::w, &HeadMode::h, &HeadMode::hTotal,
+                       &HeadMode::vTotal, &HeadMode::pclk10kHz}) {
+        auto other = mode;
+        ++(other.*field);
+        assert(!lenovoQhdTiming(other, 100000, edid, sizeof edid));
+    }
+    const uint64_t exact = modeFrameNs(mode), us = exact / 1000;
+    assert(exact == 10005359 && framePeriodNs(100000) == 10000000);
+    // Simulate one minute. Integer period truncation stays under one ns per tick.
+    const uint64_t ticks = 6000, clockNs = ticks * 2720ULL * 1510 * 100000 / 41050;
+    assert(clockNs - exact * ticks < ticks);
+    assert(clockNs - framePeriodNs(100000) * ticks > 3 * exact);
+    for (unsigned v = 0; v < mode.vTotal; ++v) {
+        const auto toEdge = usToVblank(v, 1440, mode.vTotal, us);
+        const auto normal = toEdge > 300 ? toEdge - 150 : 0;
+        assert(flipSleepUs(toEdge, us, false) == normal);
+        // 150 lines take 994 us. Line 151 is already 1000.5 us past the edge.
+        const auto past = (v + mode.vTotal - 1440) % mode.vTotal;
+        const bool wrapped = past > 0 && past <= 150;
+        assert(flipSleepUs(toEdge, us, true) == (wrapped ? 100 : normal));
+    }
+    // A status read just after the edge can still show a pending flip.
+    // Completion depends on the next successful read, never on timer expiry.
+    auto wait = [&](bool revised, unsigned readyAt) {
+        uint64_t elapsed = 0;
+        while (elapsed < readyAt) {
+            if (elapsed > 3 * us) return UINT64_MAX;
+            const uint64_t toEdge = (us + 8500 - elapsed % us) % us;
+            auto delay = flipSleepUs(toEdge, us, revised);
+            elapsed += delay ? delay + 185 : 20;
+        }
+        return elapsed;
+    };
+    for (unsigned latch = 8540; latch < 9200; ++latch) {
+        assert(wait(false, latch) > 18000);
+        assert(wait(true, latch) >= latch && wait(true, latch) < 10000);
+    }
+    assert(wait(true, 18000) >= 18000);
+    assert(wait(true, 100000) == UINT64_MAX);
+    assert(wait(false, 100000) == UINT64_MAX);
+    puts("PASS Lenovo desktop period, scan wrap, latch rechecks and stuck latch timeout");
+}
 static void checkMonitor() {
     assert(monitor(edid,256));
     for (unsigned len = 0; len < 256; ++len) assert(!monitor(edid,len));
@@ -85,6 +138,7 @@ static void checkMonitor() {
     assert(phxrot::singleMode(edid,256,2560,1440,2720,1510,&m,&t));
     assert(t.pixelHz == 410500000 && m.milliHz == 99946);
     checkFramePacing(m);
+    checkDesktopTiming(m);
     assert(phxhead::refreshMilliHz(20,200000000) == 100000);
     assert(phxhead::framePeriodNs(100000) == 10000000);
 }

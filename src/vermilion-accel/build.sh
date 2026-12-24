@@ -9,6 +9,12 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/../.." && pwd)
 set -- "-ffile-prefix-map=$ROOT=/vermilion" "-fdebug-prefix-map=$ROOT=/vermilion" \
     "-ffile-prefix-map=$HOME=/build" "-fdebug-prefix-map=$HOME=/build"
+# Experimental native HiDPI. The regular build keeps the original mode list.
+case "${PHX_LENOVO_HIDPI:-0}" in
+  0) ;;
+  1) set -- "$@" -DPHX_LENOVO_HIDPI=1 ;;
+  *) echo "PHX_LENOVO_HIDPI must be 0 or 1" >&2; exit 2 ;;
+esac
 OUT="$HERE/build/VermilionAccel.kext"
 rm -rf "$HERE/build"
 mkdir -p "$OUT/Contents/MacOS"

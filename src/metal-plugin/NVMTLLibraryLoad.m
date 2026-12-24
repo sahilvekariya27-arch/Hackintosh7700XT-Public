@@ -223,15 +223,24 @@ static NSString *nvmtl_aircache_dir(void) {
     dispatch_once(&once, ^{
         const char *e = getenv("NVMTL_AIRCACHE");
         if (e) { dir = @(e); return; }
+        NSString *browser = [nvmtl_firefox_cache() stringByAppendingPathComponent:@"aircache"];
+        if (browser && nvmtl_dir_writable(browser) && nvmtl_firefox_dir_ok(browser)) {
+            dir = browser;
+            return;
+        }
         if (faccessat(AT_FDCWD, NVMTL_AIRCACHE_DIR, W_OK, AT_EACCESS) == 0 &&
             nvmtl_dir_writable(@NVMTL_AIRCACHE_DIR)) { dir = @NVMTL_AIRCACHE_DIR; return; }
         // loginwindow can have real uid 0 and a different effective uid.
         // Retain its working per-user cache before trying confstr/TMPDIR.
         NSMutableArray<NSString *> *cand = [NSMutableArray array];
+        NSString *cache = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES).firstObject;
+        NSString *user = [cache stringByAppendingPathComponent:@"nvmtl/aircache"];
+        // Foundation resolves the agent's own sandbox directory. A passwd
+        // lookup instead gives the user's unsandboxed ~/Library/Caches.
+        if (nvmtl_icon_agent() && nvmtl_dir_writable(user)) { dir = user; return; }
         const struct passwd *pw = getpwuid(geteuid());
         if (pw && pw->pw_dir) [cand addObject:[@(pw->pw_dir) stringByAppendingPathComponent:@"Library/Caches/nvmtl/aircache"]];
-        NSArray *c = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES);
-        if (c.count) [cand addObject:[c[0] stringByAppendingPathComponent:@"nvmtl/aircache"]];
+        if (!nvmtl_icon_agent() && user) [cand addObject:user];
         char ucd[PATH_MAX];
         const size_t n = confstr(_CS_DARWIN_USER_CACHE_DIR, ucd, sizeof ucd);
         if (n > 0 && n <= sizeof ucd) {
@@ -372,6 +381,12 @@ static void nvmtl_spvcache_trim_async(NSString *dir) {
 static _Atomic int nvmtl_touch_refused;
 static void nvmtl_cache_touch(const char *path) {
     if (atomic_load_explicit(&nvmtl_touch_refused, memory_order_relaxed)) return;
+    // The agent may read and create records but cannot change timestamps.
+    // Keep explicit diagnostic directories on the normal LRU path.
+    if (nvmtl_icon_agent() && !getenv("NVMTL_AIRCACHE")) {
+        atomic_store(&nvmtl_touch_refused, 1);
+        return;
+    }
     if (utimes(path, NULL) != 0 && (errno == EPERM || errno == EACCES)) atomic_store(&nvmtl_touch_refused, 1);
 }
 // WindowServer can exceed the login watchdog timeout rebuilding shaders after a rollback.
@@ -793,7 +808,7 @@ static NSString *nvmtl_air_to_text(NSData *air) {
     gAirMiss++;
     NSString *memoryIR = nvmtl_air_in_memory(air);
     if (memoryIR.length) {
-        if ([memoryIR writeToFile:cache atomically:YES encoding:NSUTF8StringEncoding error:nil]) gAirStored++;
+        if (nvmtl_shader_text_write(memoryIR, cache)) gAirStored++;
         return nvmtl_air_text_made(memoryIR);
     }
 
@@ -810,7 +825,7 @@ static NSString *nvmtl_air_to_text(NSData *air) {
         NSError *mkerr = nil;
         [[NSFileManager defaultManager] createDirectoryAtPath:nvmtl_aircache_dir()
                                   withIntermediateDirectories:YES attributes:nil error:&mkerr];
-        if ([ll writeToFile:cache atomically:YES encoding:NSUTF8StringEncoding error:nil]) gAirStored++;
+        if (nvmtl_shader_text_write(ll, cache)) gAirStored++;
     }
     return nvmtl_air_text_made(ll);
 }
@@ -1050,7 +1065,7 @@ NSData *nvmtl_compile_library_entry(NSData *air, NSString *ll, NSString *stage, 
             }
             spvData = [NSData dataWithBytes:spv length:spvn];
             { NSError *werr = nil;
-              if (spvp && [spvData writeToFile:spvp options:NSDataWritingAtomic error:&werr]) {
+              if (spvp && nvmtl_shader_cache_write(spvData, spvp, &werr)) {
                   gSpvStored++;
                   atomic_fetch_add_explicit(&gSpvAdded, (unsigned long long)spvData.length, memory_order_relaxed);
               } else if (spvp) {
@@ -1272,7 +1287,7 @@ static NSDictionary *nvmtl_index_metallib_disk(NSData *lib, NSData *key, NSDicti
                                                                  format:NSPropertyListBinaryFormat_v1_0 options:0 error:NULL];
         // Two compiler threads can finish the same library at once. Give
         // each writer its own temporary file before publishing the record.
-        if ([out writeToFile:p atomically:YES])
+        if (nvmtl_shader_cache_write(out, p, NULL))
             nvlog("library index: disk record stored (%lu blobs, %lu externs) %s", (unsigned long)rec.count, (unsigned long)ext.count, p.lastPathComponent.UTF8String);
         else nvlog("library index: could not store the disk record %s", p.lastPathComponent.UTF8String);
     }
@@ -1285,10 +1300,9 @@ typedef struct { nvmtl_lk1_rec file; uuid_t volume; } nvmtl_lk2_rec;
 // Local APFS device numbers can change on restart. For IconServices, bind
 // the saved file identity to the volume that owns the actual path (including
 // firmlinks). Keep checking st_dev across the current read in nvmtl_stat_same.
-static BOOL nvmtl_icon_volume(const char *path, uuid_t volume) {
-    if (strcmp(getprogname(), "iconservicesagent") || geteuid() < 501 || getuid() != geteuid()) return NO;
+static BOOL nvmtl_apfs_volume(const char *path, unsigned required, uuid_t volume) {
     struct statfs fs;
-    if (statfs(path, &fs) || !(fs.f_flags & MNT_LOCAL) || strcmp(fs.f_fstypename, "apfs")) return NO;
+    if (!path || statfs(path, &fs) || (fs.f_flags & required) != required || strcmp(fs.f_fstypename, "apfs")) return NO;
     struct attrlist attr = { .bitmapcount = ATTR_BIT_MAP_COUNT, .volattr = ATTR_VOL_INFO | ATTR_VOL_UUID };
     struct { uint32_t length; uuid_t id; } result = {0};
     if (getattrlist(path, &attr, &result, sizeof result, 0) ||
@@ -1296,6 +1310,24 @@ static BOOL nvmtl_icon_volume(const char *path, uuid_t volume) {
     uuid_copy(volume, result.id);
     return YES;
 }
+static BOOL nvmtl_icon_volume(const char *path, uuid_t volume) {
+    if (strcmp(getprogname(), "iconservicesagent") || geteuid() < 501 || getuid() != geteuid()) return NO;
+    return nvmtl_apfs_volume(path, MNT_LOCAL, volume);
+}
+#ifdef NVMTL_RX7700_TUNED
+// WindowServer can be relaunched during graphics startup. The next boot
+// may assign another device number to the same read-only root snapshot.
+// Limit reuse across that change to Apple framework libraries on that
+// root. Never extend this to the translator or to writable data volumes.
+static BOOL nvmtl_ws_library_volume(NSString *path, const struct stat *st, BOOL translator, uuid_t volume) {
+    if (translator || !st || !S_ISREG(st->st_mode) || st->st_uid != 0 || (st->st_mode & 0022) ||
+        strcmp(getprogname(), "WindowServer") || ![path hasSuffix:@".metallib"] ||
+        !([path hasPrefix:@"/System/Library/Frameworks/"] ||
+          [path hasPrefix:@"/System/Library/PrivateFrameworks/"]) ||
+        [path.pathComponents containsObject:@".."] || getenv("NVMTL_WS_VOLUME_OFF")) return NO;
+    return nvmtl_apfs_volume(path.fileSystemRepresentation, MNT_LOCAL | MNT_RDONLY | MNT_ROOTFS, volume);
+}
+#endif
 static _Atomic unsigned long gLkHit, gLkMiss, gLkStale, gLkStored;
 NSData *nvmtl_lib_sha256(NSData *lib) {
     CC_SHA256_CTX hash; CC_SHA256_Init(&hash);
@@ -1327,6 +1359,10 @@ static NSData *nvmtl_file_key(NSString *path, NSData *lib, const struct stat *be
     const int weak = getenv("NVMTL_LIBMEMO_WEAK_TEST") != NULL, noct = weak || getenv("NVMTL_LIBMEMO_NOCTIME_TEST") != NULL;
     uuid_t volume;
     BOOL byVolume = !noct && nvmtl_icon_volume(path.fileSystemRepresentation, volume);
+#ifdef NVMTL_RX7700_TUNED
+    if (!noct && !byVolume)
+        byVolume = nvmtl_ws_library_volume(path, before, translator, volume);
+#endif
     struct stat now;
     if (stat(path.fileSystemRepresentation, &now) != 0 || !nvmtl_stat_same(before, &now) || (uint64_t)now.st_size != lib.length) {
         nvlog("library key memo: %s changed while it was read (or cannot be stat'ed) - hashing the bytes, storing nothing", path.UTF8String);
@@ -1378,7 +1414,7 @@ static NSData *nvmtl_file_key(NSString *path, NSData *lib, const struct stat *be
     entry.file = r;
     if (byVolume) uuid_copy(entry.volume, volume);
     [[NSFileManager defaultManager] createDirectoryAtPath:nvmtl_aircache_dir() withIntermediateDirectories:YES attributes:nil error:nil];
-    if ([[NSData dataWithBytes:&entry length:recordSize] writeToFile:rp atomically:YES]) {
+    if (nvmtl_shader_cache_write([NSData dataWithBytes:&entry length:recordSize], rp, NULL)) {
         const unsigned long st = atomic_fetch_add(&gLkStored, 1) + 1;
         if (!(st & (st - 1))) nvlog("library key memo: stored %lu (%lu B %s)", st, (unsigned long)lib.length, path.lastPathComponent.UTF8String);
     } else nvlog("library key memo: could not store %s", name);
@@ -1674,7 +1710,7 @@ NSData *nvmtl_translate_with_fc_cached(NSString *ll, NSString *stage, NSString *
     gFcMiss++;
     NSData *result = nvmtl_translate_with_fc(ll, stage, idx, sizes, payloads, n, err);
     if (result) {
-        if (path && [result writeToFile:path atomically:YES]) gFcStored++;
+        if (path && nvmtl_shader_cache_write(result, path, NULL)) gFcStored++;
         if (fcCacheOn && nvmtl_is_spirv(result)) [nvmtl_memo() setObject:result forKey:memoKey cost:result.length];
         nvlog("fc cache: miss %s %lu B %.1f ms [%lu hit, %lu miss, %lu stored]", name.UTF8String,
               (unsigned long)result.length, (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t0) / 1e6,
@@ -1758,7 +1794,7 @@ static NSData *nvmtl_reflect_air_cached(NVMTLFunction *function, NSString *ll, N
     NSData *d = [NSData dataWithBytes:j length:jn];
     if (xlate_free) xlate_free(j, jn);
     id obj = d.length ? [NSJSONSerialization JSONObjectWithData:d options:0 error:NULL] : nil;
-    if (path && [obj isKindOfClass:[NSDictionary class]] && [(NSDictionary *)obj count] && [d writeToFile:path atomically:YES]) gRfStored++;
+    if (path && [obj isKindOfClass:[NSDictionary class]] && [(NSDictionary *)obj count] && nvmtl_shader_cache_write(d, path, NULL)) gRfStored++;
     if (useCache && [obj isKindOfClass:[NSDictionary class]] && [(NSDictionary *)obj count]) [nvmtl_memo() setObject:d forKey:memoKey cost:d.length];
     if (!(mn & (mn - 1))) nvlog("refl cache: miss %s %zu B %.2f ms [%lu hit, %lu miss, %lu stored]", function ? function->_fname.UTF8String : "?",
                                 jn, (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t0) / 1e6, (unsigned long)gRfHit, mn, (unsigned long)gRfStored);
@@ -1797,7 +1833,7 @@ static NSData *nvmtl_translate_link_cached(NSString *ll, NSString *stage, const 
     }
     unsigned long mn = ++gLkMiss;
     NSData *result = nvmtl_translate_with_fc(ll, stage, idx, sizes, payloads, n, err);
-    if (result && path && [result writeToFile:path atomically:YES]) gLkStored++;
+    if (result && path && nvmtl_shader_cache_write(result, path, NULL)) gLkStored++;
     if (!(mn & (mn - 1))) nvlog("link cache: miss %lu B %.2f ms [%lu hit, %lu miss, %lu stored]", (unsigned long)result.length,
                                 (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t0) / 1e6, (unsigned long)gLkHit, mn, (unsigned long)gLkStored);
     return result;
@@ -2239,7 +2275,7 @@ NSData *nvmtl_translate_variant(NVMTLFunction *fn, NSDictionary *states, NSDicti
     NSData *hit=path?[NSData dataWithContentsOfFile:path]:nil;uint32_t magic=0;
     if(hit.length>=20 && hit.length%4==0){memcpy(&magic,hit.bytes,4);if(magic==0x07230203){[nvmtl_memo() setObject:hit forKey:memoKey cost:hit.length];nvlog("variant cache: hit %s",fn->_fname.UTF8String);return hit;}}
     NSData *result=nvmtl_translate_variant_uncached(fn,states,tgLen,err);
-    if(result){if(nvmtl_is_spirv(result))[nvmtl_memo() setObject:result forKey:memoKey cost:result.length];BOOL stored=path&&[result writeToFile:path atomically:YES];nvlog("variant cache: miss %s stored=%d",fn->_fname.UTF8String,stored);}
+    if(result){if(nvmtl_is_spirv(result))[nvmtl_memo() setObject:result forKey:memoKey cost:result.length];BOOL stored=path&&nvmtl_shader_cache_write(result, path, NULL);nvlog("variant cache: miss %s stored=%d",fn->_fname.UTF8String,stored);}
     return result;
 }
 
@@ -2265,7 +2301,7 @@ NSData *nvmtl_translate_samplers(NVMTLFunction *fn, NSDictionary *states, uint32
     uint8_t *out=NULL;size_t len=0;char e[1024]={0};
     if(xlate_sampler(fn->_air.UTF8String,fn->_stage.UTF8String,s.UTF8String,&out,&len,e,sizeof e)) {if(err)*err=@(e);return nil;}
     NSData *data=[NSData dataWithBytes:out length:len];xlate_free(out,len);
-    if(memoKey && nvmtl_is_spirv(data)){[nvmtl_memo() setObject:data forKey:memoKey cost:data.length];if(path)[data writeToFile:path atomically:YES];}
+    if(memoKey && nvmtl_is_spirv(data)){[nvmtl_memo() setObject:data forKey:memoKey cost:data.length];if(path)nvmtl_shader_cache_write(data, path, NULL);}
     return data;
 }
 

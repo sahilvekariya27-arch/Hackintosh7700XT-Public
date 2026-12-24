@@ -26,6 +26,10 @@
 #include "../../vermilion-boot/PhxDdc.h"    // phxddc::kSrcAuto / kSrcOther: the phxEdidRead source request (kext b81)
 #include "../../vermilion-boot/PhxGamma.h"  // head-1 gamma: PhxBringup's "phxPipe2SetGamma" (kext b98), resample / identity
 #include "phxhead.h"                    // M7 S3a: the second head's layout, mode rule, AGDC list, EDID fallback (host-tested)
+#include "phxhidpi.h"
+#ifdef PHX_LENOVO_HIDPI
+bool phxPrepareQhdFilters();  // nvrm-accel.cpp, immutable after initialization
+#endif
 #include "phxrotate_k.h"                // rotation S1: rotated modes + the copy's angle (phxrotate_k.cpp, phxrotate.h), off by default
 #include "phxoffer.h"                   // head 0's offer gate: only the lit mode until the daemon's restart (host-tested)
 #include "phxhp0.h"                     // hot-plug hp0: head 0 (the AOC on DP) offline / online on its HPD (host-tested)
@@ -83,6 +87,7 @@ static SInt64 gHead1VramOff = -1;
 // M7 S4a: per head (index = PhxAMDFB::fHead); head 0's are the debug.phxfb_flip* names as before, head 1's debug.phxfb1_flip*.
 static int gFlipOn[phxhead::kMaxHeads];
 static SInt64 gFlipN[phxhead::kMaxHeads], gFlipTimeouts[phxhead::kMaxHeads], gFlipWaitN, gFlipWaitUsSum, gFlipLatchUs, gFlipLatchLine;
+static SInt64 gQhdLatchRechecks;
 // M7 S3b: head 1 reads pipe 1 (OTG1 / HUBP1, read only): its refresh at start, its VBL tick's phase, whether HUBP1 scans it
 static int gHead1Scan = -1, gHead1PipeRefresh = 0;
 static SInt64 gHead1Locked = 0;
@@ -198,6 +203,7 @@ SYSCTL_QUAD(_debug, OID_AUTO, phxfb_flips, CTLFLAG_RD | CTLFLAG_LOCKED, &gFlipN[
 SYSCTL_QUAD(_debug, OID_AUTO, phxfb_flip_timeouts, CTLFLAG_RD | CTLFLAG_LOCKED, &gFlipTimeouts[0], "flips that never latched (flipping turned itself off)");
 SYSCTL_QUAD(_debug, OID_AUTO, phxfb_flip_waits, CTLFLAG_RD | CTLFLAG_LOCKED, &gFlipWaitN, "frames that waited for the previous flip to latch");
 SYSCTL_QUAD(_debug, OID_AUTO, phxfb_flip_wait_us_sum, CTLFLAG_RD | CTLFLAG_LOCKED, &gFlipWaitUsSum, "microseconds frames waited for the previous flip, summed");
+SYSCTL_QUAD(_debug, OID_AUTO, phxfb_qhd_latch_rechecks, CTLFLAG_RD | CTLFLAG_LOCKED, &gQhdLatchRechecks, "short sleeps for a pending Lenovo QHD latch just after vblank");
 SYSCTL_QUAD(_debug, OID_AUTO, phxfb_flip_latch_us, CTLFLAG_RD | CTLFLAG_LOCKED, &gFlipLatchUs, "the last test flip: microseconds from the write to the latch (-1 = never)");
 SYSCTL_QUAD(_debug, OID_AUTO, phxfb_flip_latch_line, CTLFLAG_RD | CTLFLAG_LOCKED, &gFlipLatchLine, "the last test flip: OTG0 line when the latch was seen");
 static struct sysctl_oid *const kFbOids[] = { &sysctl__debug_phxfb_alias, &sysctl__debug_phxfb_vbl_staged, &sysctl__debug_phxfb_vbl_n,
@@ -206,6 +212,7 @@ static struct sysctl_oid *const kFbOids[] = { &sysctl__debug_phxfb_alias, &sysct
                                               &sysctl__debug_phxfb_flip, &sysctl__debug_phxfb_flip_test, &sysctl__debug_phxfb_flips,
                                               &sysctl__debug_phxfb_flip_timeouts, &sysctl__debug_phxfb_flip_waits,
                                               &sysctl__debug_phxfb_flip_wait_us_sum, &sysctl__debug_phxfb_flip_latch_us,
+                                              &sysctl__debug_phxfb_qhd_latch_rechecks,
                                               &sysctl__debug_phxfb_flip_latch_line,
                                               &sysctl__debug_phxfb1_w, &sysctl__debug_phxfb1_h, &sysctl__debug_phxfb1_force,
                                               &sysctl__debug_phxfb1_state, &sysctl__debug_phxfb1_online,
@@ -298,14 +305,58 @@ class PhxAMDFB : public IOFramebuffer {
     phxhead::HeadMode fSingle = {};
     phxhead::DetailedTiming fSingleT = {};
     bool fSingleOk = false;
+    bool fQhdTiming = false;
     PhxRotHead fRot = {};   // rotation S1 (phxrotate_k.h): empty and angle 0 unless debug.phxfb_rotate names this head
     PhxRotModes rotModes() const {
         static const uint32_t kOne[1] = {1};
         if (!fNModes && fSingleOk) return PhxRotModes{fHead, kOne, 1, fEdid, fEdidLen, &fSingle};   // rot12
         return PhxRotModes{fHead, fModeIds, fNModes, fEdid, fEdidLen, nullptr};
     }
+    // Do not enlarge the firmware aperture. A 4608x2592 desktop would
+    // otherwise write through the back buffer and into unrelated VRAM.
+    IOBufferMemoryDescriptor *fDesktop = nullptr;
+    IOPhysicalAddress fDesktopPhys = 0;
+    uint32_t fDesktopMode = 1;
+    bool fDesktopReady = false;
+    bool hiDPI() const {
+        return __atomic_load_n(&fDesktopReady, __ATOMIC_ACQUIRE) &&
+               __atomic_load_n(&gHead0OfferOpen, __ATOMIC_ACQUIRE);
+    }
+    const phxhidpi::Mode *activeDesktop() const {
+        const uint32_t id = __atomic_load_n(&fDesktopMode, __ATOMIC_ACQUIRE);
+        return id == 1 ? nullptr : phxhidpi::lookup(id);
+    }
+    uint32_t presentFlags() const {
+        if (const auto *m = activeDesktop()) return phxhidpi::tag | m->id;
+        return __atomic_load_n(&fRot.reply, __ATOMIC_ACQUIRE);
+    }
+#ifdef PHX_LENOVO_HIDPI
+    void prepareDesktop() {
+        if (fHead || fBeside || fNModes || !fSingleOk || !fQhdTiming || fRot.curValid ||
+            fWidth != phxhidpi::width || fHeight != phxhidpi::height || fRowBytes != fWidth*4 ||
+            getProperty("phx-edid-live") != kOSBooleanTrue || !phxPrepareQhdFilters()) return;
+        auto *b = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+            kIODirectionInOut | kIOMemoryPhysicallyContiguous, phxhidpi::capacity, 0x0000FFFFFFFFF000ull);
+        if (!b) return;
+        if (b->prepare() != kIOReturnSuccess) { b->release(); return; }
+        IOByteCount span = 0;
+        const auto phys = b->getPhysicalSegment(0, &span, kIOMemoryMapperNone);
+        void *pixels = b->getBytesNoCopy();
+        if (!phys || !pixels || (phys & PAGE_MASK) || span < phxhidpi::capacity ||
+            b->getLength() < phxhidpi::capacity) { b->complete(); b->release(); return; }
+        bzero(pixels, phxhidpi::capacity);
+        fDesktop = b;
+        fDesktopPhys = phys;
+        // A single native mode through bring-up. The existing startup
+        // script drops IOFBConfig immediately before its WindowServer handoff.
+        __atomic_store_n(&gHead0OfferOpen, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&fDesktopReady, true, __ATOMIC_RELEASE);
+        setProperty("PhxHiDPIBackings", phxhidpi::count, 32);
+        PFBLOG("Lenovo 100 Hz: reserved %u bytes for HiDPI", phxhidpi::capacity);
+    }
+#endif
     bool listed(IODisplayModeID m) const {
-        if (!fNModes) return m == 1;
+        if (!fNModes) return m == 1 || (hiDPI() && phxhidpi::lookup((uint32_t)m));
         for (unsigned i = 0; i < fNModes; i++) if ((IODisplayModeID)fModeIds[i] == m) return true;
         return false;
     }
@@ -585,9 +636,10 @@ class PhxAMDFB : public IOFramebuffer {
                 flipWrite(fAmc, true); fFrontB = false; gFlipOn[fHead] = 0;
                 return false;
             }
-            const uint64_t us = usToVblank();
-            if (us > 300) {
-                uint64_t d; clock_interval_to_deadline((uint32_t)(us - 150), kMicrosecondScale, &d);
+            const uint32_t sleepUs = phxhead::flipSleepUs(usToVblank(), fFrameNs / 1000, fQhdTiming);
+            if (sleepUs) {
+                if (sleepUs == phxhead::kQhdRecheckUs) OSAddAtomic64(1, &gQhdLatchRechecks);
+                uint64_t d; clock_interval_to_deadline(sleepUs, kMicrosecondScale, &d);
                 IOLockSleepDeadline(fFlipLock, (event_t)&fReq, d, THREAD_UNINT);
             } else {
                 IODelay(20);
@@ -699,7 +751,7 @@ public:
             r->kva = (void *)(fFrontB ? fSurfMap : fBackMap)->getVirtualAddress();
             r->phys = fBase; r->actualSize = round_page_64((uint64_t)fRowBytes * fHeight);
             r->width = fWidth; r->height = fHeight; r->pitch = fRowBytes;
-            r->flags = __atomic_load_n(&fRot.reply, __ATOMIC_ACQUIRE);   // rotation S1: the copy's angle (0 = none)
+            r->flags = presentFlags();
             ret = kIOReturnSuccess;
         }
         IOLockUnlock(fFlipLock);
@@ -760,6 +812,7 @@ public:
     bool isConsoleDevice() override { return fHead == 0 && !fBeside; }
     IODeviceMemory *getApertureRange(IOPixelAperture aperture) override {
         if (aperture != kIOFBSystemAperture) return nullptr;
+        if (const auto *m = activeDesktop()) return IODeviceMemory::withRange(fDesktopPhys, m->bytes());
         return IODeviceMemory::withRange(fBase, (IOPhysicalLength)fRowBytes * fHeight);
     }
     IODeviceMemory *getVRAMRange() override { return getApertureRange(kIOFBSystemAperture); }
@@ -770,12 +823,18 @@ public:
     volatile UInt32 fOfferCount = 0;
     IOItemCount getDisplayModeCount() override {
         uint32_t tmp[phxhead::kNMaxModes];
-        const unsigned k = fNModes ? phxoffer::offered(fModeIds, fNModes, fModeId, offerClosed(), tmp) : 1;
+        const unsigned k = fNModes ? phxoffer::offered(fModeIds, fNModes, fModeId, offerClosed(), tmp) : (hiDPI() ? phxhidpi::count : 1);
         fOfferCount = k;
         return k;
     }
     IOReturn getDisplayModes(IODisplayModeID *modes) override {
-        if (!fNModes) { modes[0] = 1; return kIOReturnSuccess; }
+        if (!modes) return kIOReturnBadArgument;
+        if (!fNModes) {
+            const unsigned limit = fOfferCount;
+            const unsigned n = hiDPI() && limit == phxhidpi::count ? limit : 1;
+            for (unsigned i = 0; i < n; ++i) modes[i] = (IODisplayModeID)phxhidpi::modes[i].id;
+            return kIOReturnSuccess;
+        }
         uint32_t tmp[phxhead::kNMaxModes];
         unsigned k = phxoffer::offered(fModeIds, fNModes, fModeId, offerClosed(), tmp);
         if (fOfferCount && k > fOfferCount) k = fOfferCount;
@@ -785,6 +844,9 @@ public:
     void head0OfferOpen(const char *why);
     // mode switch: each listed mode reports its plan's nominal rate; only the mode lit at start is the default (R0 D3)
     IOOptionBits modeFlags(IODisplayModeID mode) const {
+        if (hiDPI()) return kDisplayModeValidFlag | kDisplayModeSafeFlag |
+            kDisplayModeValidForHiResFlag | kDisplayModeAlwaysShowFlag |
+            (mode == 1 ? (kDisplayModeDefaultFlag | kDisplayModeNativeFlag) : kDisplayModeNotPresetFlag);
         return kDisplayModeValidFlag | kDisplayModeSafeFlag |
                (!fNModes || (uint32_t)mode == phxRotDefaultId(fHead, fBootModeId, fModeId) ? kDisplayModeDefaultFlag : 0);   // rotation rot2
     }
@@ -792,7 +854,10 @@ public:
         if (phxRotOwns(fRot, fHead, mode)) return phxRotInfo(fRot, fHead, mode, info, rotModes().single);
         if (!listed(mode) || !info) return kIOReturnBadArgument;
         bzero(info, sizeof(*info));
-        info->maxDepthIndex = 0; info->nominalWidth = fWidth; info->nominalHeight = fHeight;
+        const auto *backing = hiDPI() ? phxhidpi::lookup((uint32_t)mode) : nullptr;
+        info->maxDepthIndex = 0;
+        info->nominalWidth = backing ? backing->w : fWidth;
+        info->nominalHeight = backing ? backing->h : fHeight;
         const phxhead::HeadMode *hm = fNModes ? phxhead::headMode(fHead, (uint32_t)mode) : nullptr;
         const uint32_t mhz = hm ? hm->milliHz : fRefreshMilliHz;
         info->refreshRate = (IOFixed1616)(((uint64_t)mhz << 16) / 1000); info->flags = modeFlags(mode);
@@ -808,23 +873,43 @@ public:
         pi->componentMasks[0] = 0x00FF0000; pi->componentMasks[1] = 0x0000FF00; pi->componentMasks[2] = 0x000000FF;
         strlcpy(pi->pixelFormat, IO32BitDirectPixels, sizeof(pi->pixelFormat));
         pi->activeWidth = fWidth; pi->activeHeight = fHeight;
+        if (hiDPI() && mode != 1) {
+            const auto *m = phxhidpi::lookup((uint32_t)mode);
+            if (!m) return kIOReturnUnsupportedMode;
+            pi->activeWidth = m->w; pi->activeHeight = m->h; pi->bytesPerRow = m->pitch();
+        }
         return kIOReturnSuccess;
     }
     IOReturn getCurrentDisplayMode(IODisplayModeID *mode, IOIndex *depth) override {
+        if (const auto *m = activeDesktop()) { *mode = (IODisplayModeID)m->id; *depth = 0; return kIOReturnSuccess; }
         // rot14: a rotated id only while its plan is still the raster (a resync may have moved fModeId, phxrot::currentId)
         *mode = (IODisplayModeID)phxrot::currentId(fRot.curValid, fRot.cur.id, fRot.cur.plan, fNModes ? fModeId : 1); *depth = 0;
         return kIOReturnSuccess; }
-    IOReturn getStartupDisplayMode(IODisplayModeID *mode, IOIndex *depth) override { return getCurrentDisplayMode(mode, depth); }
+    IOReturn getStartupDisplayMode(IODisplayModeID *mode, IOIndex *depth) override {
+        if (hiDPI()) { *mode = 1; *depth = 0; return kIOReturnSuccess; }
+        return getCurrentDisplayMode(mode, depth);
+    }
     // rotation S1: a rotated mode is its plan's raster (the pipe switches only when the rate differs), then the angle
     IOReturn setDisplayMode(IODisplayModeID mode, IOIndex depth) override {
         const bool rot = phxRotOwns(fRot, fHead, mode);
         const IODisplayModeID hw = rot ? (IODisplayModeID)phxRotPlan(fRot, mode) : mode;
         IOReturn r;
+        if (hiDPI() && !rot) {
+            // The display link, clocks, scanout slots and HDMI packets stay put.
+            if (depth || !phxhidpi::lookup((uint32_t)mode)) return kIOReturnUnsupportedMode;
+            if (fRot.curValid) phxRotSelect(fRot, fHead, 0);
+            __atomic_store_n(&fDesktopMode, (uint32_t)mode, __ATOMIC_RELEASE);
+            setProperty("PhxHiDPISelectedID", (uint32_t)mode, 32);
+            return kIOReturnSuccess;
+        }
         if (!fNModes) r = (hw == 1 && depth == 0) ? kIOReturnSuccess : kIOReturnUnsupported;
         else if (depth != 0 || !listed(hw)) r = kIOReturnUnsupportedMode;
         else if (fHead) r = switchHead1Mode(hw);
         else { OSIncrementAtomic(&gHead0SwBusy); r = switchHead0Mode(hw); OSDecrementAtomic(&gHead0SwBusy); }   // hp0 holds meanwhile
-        if (r == kIOReturnSuccess && (rot || fRot.curValid)) phxRotSelect(fRot, fHead, rot ? (uint32_t)mode : 0);
+        if (r == kIOReturnSuccess && (rot || fRot.curValid)) {
+            __atomic_store_n(&fDesktopMode, 1u, __ATOMIC_RELEASE);
+            phxRotSelect(fRot, fHead, rot ? (uint32_t)mode : 0);
+        }
         return r;
     }
     IOReturn getTimingInfoForDisplayMode(IODisplayModeID mode, IOTimingInformation *info) override {
@@ -832,6 +917,9 @@ public:
         if (!listed(mode) || !info) return kIOReturnUnsupportedMode;
         bzero(info, sizeof(*info));
         info->appleTimingID = kIOTimingIDInvalid;   // not an Apple standard timing
+        // Backings have no wire timing of their own. Advertising the native
+        // DTD for each could cause a large 1x desktop to win at boot.
+        if (hiDPI() && mode != 1) return kIOReturnSuccess;
         // head 0 with its mode list (F1): the mode's AOC EDID DTD (phxhead::detailedTiming), so a startup-timing is saved and
         // a head-1 connect change re-applies it instead of the default 60;
         // otherwise no detailed timing: the panel keeps the firmware's
@@ -995,6 +1083,10 @@ public:
     }
     IOReturn connectFlags(IOIndex, IODisplayModeID mode, IOOptionBits *flags) override {
         if (flags && phxRotOwns(fRot, fHead, mode)) { *flags = kDisplayModeValidFlag | kDisplayModeSafeFlag; return kIOReturnSuccess; }
+        if (hiDPI()) {
+            if (flags) *flags = listed(mode) ? modeFlags(mode) : 0;
+            return kIOReturnSuccess;
+        }
         if (flags) *flags = fNModes ? (listed(mode) && (!offerClosed() || phxoffer::isOffered(fModeIds, fNModes, fModeId, true, (uint32_t)mode))
                                        ? modeFlags(mode) : 0) : kDisplayModeValidFlag | kDisplayModeSafeFlag | kDisplayModeDefaultFlag;
         return kIOReturnSuccess;
@@ -1051,11 +1143,20 @@ public:
             NVRMVramRequest *r = (NVRMVramRequest *)p1;
             if (!r || r->version != NVRM_VRAM_ABI_VERSION) return kIOReturnBadArgument;
             if (!fSurfMap) return kIOReturnNotReady;
+            // The desktop resource may be larger than either scanout. Only
+            // initFramebufferResource requests it. Copies still target A/B.
+            if (r->flags == phxhidpi::desktopRequest) {
+                if (const auto *m = activeDesktop()) {
+                    r->phys = fDesktopPhys; r->actualSize = m->bytes(); r->kva = fDesktop->getBytesNoCopy();
+                    r->width = m->w; r->height = m->h; r->pitch = m->pitch(); r->flags = 0;
+                    return kIOReturnSuccess;
+                }
+            }
             IOMemoryMap *alias = (gAlias && fHead == 0) ? aliasMap() : nullptr;   // head 1: its BAR mapping only
             r->kva = (void *)(alias ? alias : fSurfMap)->getVirtualAddress();
             r->phys = fBase; r->actualSize = round_page_64((uint64_t)fRowBytes * fHeight);
             r->width = fWidth; r->height = fHeight; r->pitch = fRowBytes;
-            r->flags = __atomic_load_n(&fRot.reply, __ATOMIC_ACQUIRE);   // rotation S1: the copy's angle (0 = none)
+            r->flags = presentFlags();
             return kIOReturnSuccess;
         }
         // head 1 has no VRAM pool (since S4a it has its own double buffer, debug.phxfb1_flip): the accelerator's allocations and RM
@@ -1225,11 +1326,11 @@ static int phxfbFlipTestSysctl SYSCTL_HANDLER_ARGS
 void PhxAMDFB::head0OfferOpen(const char *why)
 {
     if (fHead != 0 || gHead0OfferOpen) return;
-    gHead0OfferOpen = 1;
+    __atomic_store_n(&gHead0OfferOpen, 1, __ATOMIC_RELEASE);
     OSAddAtomic64(1, &gHead0OfferOpens);
     const bool had = getProperty("IOFBConfig") != nullptr;
     removeProperty("IOFBConfig");
-    PFBLOG("head 0 offer gate open (%s): %u modes offered, IOFBConfig %s", why ? why : "?", fNModes, had ? "dropped" : "absent");
+    PFBLOG("head 0 offer gate open (%s): %u modes offered, IOFBConfig %s", why ? why : "?", hiDPI() ? phxhidpi::count : fNModes, had ? "dropped" : "absent");
 }
 static int phxfb0OfferSysctl SYSCTL_HANDLER_ARGS
 {
@@ -1406,12 +1507,21 @@ bool PhxAMDFB::start(IOService *provider)
             fRefreshMilliHz = rate;
             fFrameNs = phxhead::framePeriodNs(rate);
         }
+        // Keep the public refresh, hardware timings and startup guard unchanged.
+        fQhdTiming = phxhead::lenovoQhdTiming(fSingle, rate, fEdid, fEdidLen);
+        if (fQhdTiming) {
+            fFrameNs = phxhead::modeFrameNs(fSingle);
+            setProperty("PhxFBQhdPeriodNs", fFrameNs, 64);
+        }
     }
     gHead0Refresh = (int)fRefreshMilliHz;
     setProperty("PhxFBRefreshMilliHz", fRefreshMilliHz, 32);
     if (fHTotal) { setProperty("PhxFBHTotal", fHTotal, 32); setProperty("PhxFBVTotal", fVTotal, 32); }   // the AGDC's panel timing
     nanoseconds_to_absolutetime(fFrameNs, &gPhxFrameAbs);
     fFlipLock = IOLockAlloc();
+#ifdef PHX_LENOVO_HIDPI
+    if (fFlipLock) prepareDesktop();
+#endif
     gPhxFB = this;
     fVblTimer = thread_call_allocate(vblFire, this);
     if (fVblTimer) { uint64_t d; clock_interval_to_deadline((uint32_t)(fFrameNs / 1000), kMicrosecondScale, &d); fVblNext = d; thread_call_enter_delayed(fVblTimer, d); }
@@ -1842,4 +1952,9 @@ void PhxAMDFB::stop(IOService *provider)
     OSSafeReleaseNULL(fVa);
     poolFree();
     IOFramebuffer::stop(provider);
+    if (fDesktop) {
+        __atomic_store_n(&fDesktopReady, false, __ATOMIC_RELEASE);
+        __atomic_store_n(&fDesktopMode, 1u, __ATOMIC_RELEASE);
+        fDesktop->complete(); OSSafeReleaseNULL(fDesktop);
+    }
 }

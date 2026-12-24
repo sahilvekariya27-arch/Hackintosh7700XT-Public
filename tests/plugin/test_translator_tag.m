@@ -192,6 +192,86 @@ static int checkIconVolume(NSString *dir, NSString *file, NSData *data) {
     return 0;
 }
 
+#ifdef NVMTL_RX7700_TUNED
+// Only change the saved device number, never the system file or the
+// device number in the two live stat snapshots. All writes go to the
+// test's private temporary directory.
+static int checkWindowServerVolume(NSString *dir) {
+    NSString *path = @"/System/Library/Frameworks/QuartzCore.framework/Versions/A/Resources/default.metallib";
+    struct stat st;
+    uuid_t volume;
+    CHECK(stat(path.fileSystemRepresentation, &st) == 0);
+    NSData *lib = nvmtl_map_system_metallib(path, &st);
+    CHECK(lib && !nvmtl_ws_library_volume(path, &st, NO, volume));
+    NSData *reference = nvmtl_lib_sha256(lib);
+    const char *previous = getprogname();
+    setprogname("WindowServer");
+    CHECK(nvmtl_ws_library_volume(path, &st, NO, volume));
+    CHECK(!nvmtl_ws_library_volume(path, &st, YES, volume));
+    CHECK(!nvmtl_ws_library_volume(@"/Library/Frameworks/default.metallib", &st, NO, volume));
+    CHECK(!nvmtl_ws_library_volume(@"/System/Library/Frameworks/../default.metallib", &st, NO, volume));
+    CHECK(!nvmtl_ws_library_volume(dir, &st, NO, volume));
+    struct stat changed = st;
+    changed.st_uid = 501;
+    CHECK(!nvmtl_ws_library_volume(path, &changed, NO, volume));
+    changed = st;
+    changed.st_mode |= 0020;
+    CHECK(!nvmtl_ws_library_volume(path, &changed, NO, volume));
+    changed = st;
+    changed.st_dev ^= 1;
+    CHECK(!nvmtl_libkey_for_file(path, lib, &changed));
+    for (unsigned stable = 0; stable < 2; stable++) {
+        if (stable) unsetenv("NVMTL_WS_VOLUME_OFF");
+        else CHECK(setenv("NVMTL_WS_VOLUME_OFF", "1", 1) == 0);
+        NSFileManager *fm = NSFileManager.defaultManager;
+        NSSet *old = [NSSet setWithArray:[fm contentsOfDirectoryAtPath:dir error:NULL]];
+        CHECK([nvmtl_libkey_for_file(path, lib, &st) isEqual:reference]);
+        NSString *record = nil;
+        for (NSString *name in [fm contentsOfDirectoryAtPath:dir error:NULL])
+            if (![old containsObject:name] && [name hasPrefix:stable ? @"lk2-" : @"lk1-"])
+                record = [dir stringByAppendingPathComponent:name];
+        CHECK(record);
+        NSData *original = [NSData dataWithContentsOfFile:record];
+        CHECK(original.length == (stable ? sizeof(nvmtl_lk2_rec) : sizeof(nvmtl_lk1_rec)));
+        nvmtl_lk2_rec rec = {0};
+        memcpy(&rec, original.bytes, original.length);
+        if (stable) CHECK(!uuid_compare(volume, rec.volume));
+        double ms = 0;
+        for (unsigned i = 0; i < 4; ++i) {
+            rec.file.dev ^= 1;
+            CHECK([[NSData dataWithBytes:&rec length:original.length] writeToFile:record atomically:YES]);
+            unsigned long hits = gLkHit, stores = gLkStored;
+            uint64_t t = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            NSData *got = nvmtl_libkey_for_file(path, lib, &st);
+            ms += (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t) / 1e6;
+            CHECK([got isEqual:reference] && gLkHit == hits + stable && gLkStored == stores + 1 - stable);
+            rec.file.dev ^= 1;
+        }
+        printf("QuartzCore %lu bytes, renumbered record, %s mean %.3f ms\n",
+               (unsigned long)lib.length, stable ? "volume" : "legacy", ms/4);
+        if (stable) for (int i = 0; i < 7; ++i) {
+            memcpy(&rec, original.bytes, sizeof rec);
+            size_t len = sizeof rec;
+            switch (i) {
+                case 0: rec.volume[0] ^= 1; break;
+                case 1: rec.file.key[0] ^= 1; break;
+                case 2: rec.file.ino ^= 1; break;
+                case 3: rec.file.mtn ^= 1; break;
+                case 4: rec.file.ctn ^= 1; break;
+                case 5: rec.file.edge[0] ^= 1; break;
+                case 6: --len; break;
+            }
+            CHECK([[NSData dataWithBytes:&rec length:len] writeToFile:record atomically:YES]);
+            unsigned long stores = gLkStored;
+            CHECK([nvmtl_libkey_for_file(path, lib, &st) isEqual:reference] && gLkStored == stores + 1);
+        }
+    }
+    setprogname(previous);
+    puts("PASS WindowServer read-only APFS, isolated namespaces, device changes and corruption");
+    return 0;
+}
+#endif
+
 int main(void) {
     @autoreleasepool {
         CHECK(geteuid() >= 501 && getuid() == geteuid());
@@ -257,6 +337,9 @@ int main(void) {
             puts("PASS translator tags, cache hits, disabled and weak modes, corruption, updates, metallib isolation, stale snapshots and removal");
             CHECK(checkLoginRollback(dir) == 0);
             CHECK(checkCompositorTranslator(dir) == 0);
+#ifdef NVMTL_RX7700_TUNED
+            CHECK(checkWindowServerVolume(dir) == 0);
+#endif
             CHECK(checkMesaCache(dir) == 0);
         } @finally {
             [fm removeItemAtPath:dir error:NULL];

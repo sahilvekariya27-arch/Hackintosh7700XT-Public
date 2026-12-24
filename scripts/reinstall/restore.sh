@@ -86,10 +86,13 @@ stage() {
     sed -e "s|@PHX_ROOT@|$gpu|g" -e "s|@PHX_USER@|$user|g" local.phxboot.plist.in > "$plist"
     plutil -insert EnvironmentVariables.PHXBOOT_G -string "$gpu" "$plist"
     plutil -insert EnvironmentVariables.PHXBOOT_HOME -string "$system" "$plist"
+    plutil -insert EnvironmentVariables.PHXBOOT_WSPTMP -string "$system/private" "$plist"
     plutil -lint "$plist"
     [[ $(plutil -extract ProgramArguments.1 raw -o - "$plist") == "$gpu/phxboot-navi32.sh" ]]
     chmod -R go-w,a+rX "$base" "$root$kext" "$bundles/NVMTLDriver.bundle" "$bundles/nvmtl"
     chmod 755 "$base/gpu/metaltest" "$base/gpu/"*.sh "$base/gpu/phxctl/"*.sh
+    # Keep the probe log and WindowServer preference scratch files private.
+    mkdir -m 700 "$base/private"
     if [[ -z "$root" ]]; then
         chown -R root:wheel "$base" "$root$kext" "$bundles/NVMTLDriver.bundle" "$bundles/nvmtl" \
             "$bundles/nvmtl-allow.txt" "$root/usr/local/sbin/"{phxctl,mesboot}

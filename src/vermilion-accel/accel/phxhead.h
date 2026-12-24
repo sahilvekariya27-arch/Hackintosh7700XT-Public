@@ -247,6 +247,25 @@ inline uint32_t modeFor(unsigned head, uint32_t milliHz, const uint32_t *ids, un
 constexpr uint64_t modeFrameNs(const HeadMode &m) {
     return m.pclk10kHz ? (uint64_t)m.hTotal * m.vTotal * 100000ull / m.pclk10kHz : 16666667ull;
 }
+// This single-mode Lenovo is advertised as 100 Hz. Its decoded 410.50 MHz
+// timing takes 10,005,359 ns. Rounding the timer to 10 ms walks it through a
+// full scan every ~18.7 seconds. Only use the DTD after link validation.
+constexpr bool lenovoQhdTiming(const HeadMode &m, uint32_t rate, const uint8_t *edid, uint32_t len) {
+    return rate == 100000 && m.w == 2560 && m.h == 1440 && m.hTotal == 2720 &&
+           m.vTotal == 1510 && m.pclk10kHz == 41050 && edid && len >= 128 &&
+           edid[8] == 0x30 && edid[9] == 0xae && edid[10] == 0xbf && edid[11] == 0x67;
+}
+
+// The scan line can wrap between testing the pending bit and sampling
+// position. A just-wrapped line means the *next* vblank is a frame away,
+// but the current latch may clear in microseconds. Sleep briefly and poll
+// the real latch again. Zero selects the existing near-edge poll.
+constexpr uint32_t kQhdRecheckUs = 100;
+constexpr uint32_t flipSleepUs(uint64_t untilUs, uint64_t frameUs, bool qhd) {
+    if (untilUs <= 300) return 0;
+    if (qhd && untilUs <= frameUs && frameUs - untilUs <= 1000) return kQhdRecheckUs;
+    return (uint32_t)(untilUs - 150);
+}
 // ---- head 0's detailed timings (F1) ----------------------------------------
 // What getTimingInfoForDisplayMode reports for head 0's listed modes, so IOFramebuffer saves a startup-timing
 // (extSetStartupDisplayMode keeps one only for a kIODetailedTimingValid mode) and CoreDisplay's connect-change handler

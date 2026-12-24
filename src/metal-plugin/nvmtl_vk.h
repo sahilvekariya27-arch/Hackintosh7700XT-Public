@@ -7,6 +7,9 @@
 #pragma once
 #include <stdint.h>
 #include <stddef.h>
+#if defined(NVMTL_RX_TIMELINE)
+#include "nvmtl_rx_timeline.h"
+#endif
 const char *nvmtl_image_ident(const void *addr, char *out, size_t n);
 typedef struct { void *buf; void *mem; void *map; size_t size; size_t alloc; int placed; void *pool; size_t poff; int imported; int bar1; size_t moff; int sparse, sysmem; int htype; /* its memory type + 1 when known (0 = unknown) */ } nvk_buffer;
 #include "nvmtl_sample_positions.h"
@@ -76,6 +79,9 @@ typedef struct { void *cb; void *fb; void *pool; void *dset[2]; void *depth_view
                  unsigned direct_sass;   /* recorded a dispatch of compiled machine code: never reuse this pool */
                  void *occlusion_pages; uint32_t occlusion_count;
                  void *timing_pool; nvmtl_gpu_interval timing;
+#if defined(NVMTL_RX_TIMELINE)
+                 nvmtl_rx_record rx_trace;
+#endif
                  void *pt_pool; unsigned pt_n, pt_open; uint32_t pt_w[128], pt_h[128], pt_f[128]; uint32_t pt_fs[128][4];
                  void *counter_recording; unsigned counter_error;
                  nvmtl_sample_pattern sample_pattern;
@@ -87,6 +93,12 @@ typedef struct { void *cb; void *fb; void *pool; void *dset[2]; void *depth_view
                  /* Vulkan graphics bindings persist until changed; compute has its own bind point. */
                  void *graphics_pipeline, *graphics_layout, *graphics_sets[3];
                  uint32_t graphics_set_count, graphics_offset_count, graphics_offsets[2 * (NVMTL_DYNBUF_MAX + 1)];
+                 /* Private recording state, never copied to the kernel or shared between queues. */
+                 struct {
+                     void *vertex[4], *index, *fetch;
+                     uint64_t offset[4], index_offset;
+                     uint32_t slot[4], stride[4], valid, topology, index_type, fetch_mask;
+                 } rx;
                } nvk_cmdbuf;
 int  nvmtl_vk_init(void);
 int nvmtl_vk_sample_positions_backend(void);

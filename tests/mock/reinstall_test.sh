@@ -18,6 +18,8 @@ pref="$root$system/local.phxboot.plist"
 [[ $(plutil -extract EnvironmentVariables.PHX_USER raw -o - "$pref") == other_account ]]
 [[ $(plutil -extract EnvironmentVariables.PHXBOOT_HOME raw -o - "$pref") == "$system" ]]
 [[ $(plutil -extract EnvironmentVariables.PHXBOOT_G raw -o - "$pref") == "$gpu" ]]
+[[ $(plutil -extract EnvironmentVariables.PHXBOOT_WSPTMP raw -o - "$pref") == "$system/private" ]]
+[[ -d "$root$system/private" && $(stat -f '%Lp' "$root$system/private") == 700 ]]
 [[ $(find "$root$gpu/fw/navi32" -name '*.bin' | wc -l) -eq 13 ]]
 [[ -x "$root$gpu/metaltest" && -x "$root$gpu/phxctl.bin" ]]
 [[ -f "$root$gpu/phxboot-sdma" && -f "$root$gpu/phxboot-cg" && $(cat "$root$gpu/phxboot-uclk") == 456 ]]
@@ -61,6 +63,23 @@ if bash restore.sh --check >"$tmp/error" 2>&1; then exit 1; fi
 grep -q 'Unexpected link' "$tmp/error"
 rm "$extra"
 echo "PASS additional files and symlinks rejected"
+# A fresh archive checksum must not bless an accelerator, translator or
+# plugin from another release. Exercise the separate release pins.
+cp SHA256SUMS "$tmp/original.sums"
+for file in payload/VermilionAccel.kext/Contents/MacOS/VermilionAccel \
+            payload/NVMTLDriver.bundle/Contents/MacOS/{NVMTLDriver,libnvmtl_translate.dylib}; do
+    cp "$file" "$tmp/saved.binary"
+    printf 'changed' >>"$file"
+    grep -Fv "  $file" "$tmp/original.sums" >SHA256SUMS
+    shasum -a 256 "$file" >>SHA256SUMS
+    shasum -a 256 -c SHA256SUMS >/dev/null
+    if bash restore.sh --check >"$tmp/error" 2>&1; then exit 1; fi
+    grep -qi 'checksum' "$tmp/error"
+    mv "$tmp/saved.binary" "$file"
+done
+cp "$tmp/original.sums" SHA256SUMS
+bash restore.sh --check >/dev/null
+echo "PASS mixed graphics binaries rejected even with regenerated archive checksums"
 printf '\n' >> "$kit/payload/gpu/phxboot-navi32.sh"
 if bash restore.sh --check >"$tmp/error" 2>&1; then exit 1; fi
 grep -i 'checksum' "$tmp/error"

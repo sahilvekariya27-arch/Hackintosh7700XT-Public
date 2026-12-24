@@ -22,13 +22,39 @@ static int nvmtl_fastgate_on(void)
                   nvlog("descriptor fast-path gate by pipeline reads %s (NVMTL_FASTGATE)", on ? "ON" : "off"); }
     return on;
 }
+// One candidate per lookup for small, alternating graphics sets. The index
+// never establishes identity. Compare every binding, then validate liveness
+// and address page in the caller. A collision is an ordinary miss.
+static int nvmtl_rx_set_index(const nvmtl_bindtable *t, uint32_t which, const uint64_t *pm)
+{
+    _Static_assert(NVMTL_ADDRESS_BINDING == 192, "update small set indexing");
+    if (pm[3] & ~1ull) return -1;
+    unsigned n = 0;
+    uintptr_t h = pm[3];
+    for (unsigned w = 0; w < 3; ++w) {
+        for (uint64_t b = pm[w]; b; b &= b - 1) {
+            if (++n > 8) return -1;
+            unsigned i = w * 64 + (unsigned)__builtin_ctzll(b);
+            const nvmtl_slot *sl = &t->s[which][i];
+            if (!sl->h || sl->kind == NVMTL_SLOT_TEXBUF) return -1;
+            h = (h * 33u) ^ ((uintptr_t)sl->h + sl->off + i);
+        }
+    }
+    h ^= h >> 16;
+    h ^= h >> 8;
+    h ^= h >> 4;
+    return n ? (int)(h % NVMTL_SETCACHE_N) : -1;
+}
 // A cached set that holds the current contents of every binding in pm; *match gets the bindings of that set that still
 // hold the current contents (its coverage from now on).
 static const struct nvmtl_setkey *nvmtl_setcache_find(const nvmtl_bindtable *t, uint32_t which, const uint64_t *pm, const uint64_t *tb,
-                                                      uint64_t match[4])
+                                                      uint64_t match[4], int direct)
 {
-    for (uint32_t e = 0; e < t->nkey[which] && e < NVMTL_SETCACHE_N; e++) {
+    uint32_t start = direct >= 0 ? (uint32_t)direct : 0;
+    uint32_t end = direct >= 0 ? start + 1 : t->nkey[which];
+    for (uint32_t e = start; e < end && e < NVMTL_SETCACHE_N; e++) {
         const struct nvmtl_setkey *k = &t->key[which][e];
+        if (direct >= 0 && (!k->set || memcmp(pm, k->m, sizeof k->m))) return NULL;
         int ok = 1;
         for (int w = 0; w < 4 && ok; w++) ok = !(pm[w] & ~k->m[w]) && k->tb[w] == tb[w];
         if (!ok) continue;
@@ -46,13 +72,13 @@ static const struct nvmtl_setkey *nvmtl_setcache_find(const nvmtl_bindtable *t, 
     return NULL;
 }
 static void nvmtl_setcache_note(nvmtl_bindtable *t, uint32_t which, VkDescriptorSet set, unsigned idx, const uint64_t *m,
-                                const uint64_t *tb, uint32_t dyn, void *tab)
+                                const uint64_t *tb, uint32_t dyn, void *tab, int direct)
 {
     uint32_t n = 0;
     for (int k = 0; k < 4; k++) n += (uint32_t)__builtin_popcountll(m[k]);
     if (n > NVMTL_SETKEY_SLOTS) return;
-    struct nvmtl_setkey *k = &t->key[which][t->nkey[which] % NVMTL_SETCACHE_N];
-    t->nkey[which]++;
+    uint32_t index = direct >= 0 ? (uint32_t)direct : t->nkey[which]++ % NVMTL_SETCACHE_N;
+    struct nvmtl_setkey *k = &t->key[which][index];
     k->set = set; k->idx = idx; k->dyn = dyn; k->tab = tab; k->n = 0;
     memcpy(k->m, m, sizeof k->m); memcpy(k->tb, tb, sizeof k->tb);
     for (int w = 0; w < 4; w++)

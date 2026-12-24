@@ -364,6 +364,10 @@ st="${SIM_STATE:-/tmp}"; echo "shutdown $* @ $(date +%s)" >>"$st/shutdown.log"
 # SIM_SHUTDOWN_TERM=1: launchd's TERM reaches the daemon while its own `shutdown -r now` is still running (m2_fail)
 [ "${SIM_SHUTDOWN_TERM:-0}" = 1 ] && kill -TERM "$PPID"; exit 0
 EOF
+  cat >"$BIN/date" <<'EOF'
+#!/bin/bash
+if [ "${1:-}" = +%s ] && [ -f "$SIM_STATE/watch-clock" ]; then cat "$SIM_STATE/watch-clock"; else exec /bin/date "$@"; fi
+EOF
   cat >"$BIN/sleep" <<'EOF'
 #!/bin/bash
 rd(){ RV=$2; [ -r "$1" ] && IFS= read -r RV <"$1"; return 0; }   # = $(cat <file> 2>/dev/null || echo <default>) without a process
@@ -382,6 +386,18 @@ fi
 wsbump(){ rd "$st/wspid" 12345; o=$RV; echo $((o+1)) >"$st/wspid"; [ "$1" = corpse ] && echo "$o" >>"$st/corpses"; }
 if [ "${1:-}" = 5 ] && [ -n "${SIM_WS_SILENT:-}" ] && [ -e "$st/killed" ]; then
   rd "$st/silentn" 0; n=$RV; [ $n -lt "$SIM_WS_SILENT" ] && { echo $((n+1)) >"$st/silentn"; wsbump corpse; }
+fi
+if [ "${1:-}" = 15 ] && [ -f "$st/watch-schedule" ]; then
+  rd "$st/watch-tick" 0; tick=$((RV+1)); echo "$tick" >"$st/watch-tick"
+  read -r stamp events < <(sed -n "${tick}p" "$st/watch-schedule")
+  [ -n "$stamp" ] && echo "$stamp" >"$st/watch-clock"
+  for event in $events; do
+    case "$event" in
+      corpse) wsbump corpse;;
+      rotate) rm -f "$dr"/WindowServer-*.ips;;
+      *) : >"$dr/WindowServer-$event.ips";;
+    esac
+  done
 fi
 if [ "${1:-}" = 15 ] && { [ -n "${SIM_WS_LATE_SILENT:-}" ] || [ -n "${SIM_WS_LATE_LOGOUT:-}" ]; }; then
   rd "$st/laten" 0; n=$RV; echo $((n+1)) >"$st/laten"
@@ -886,6 +902,22 @@ sc_b21_off_fails() {    world; sfn_set true; echo absent >"$FR/gpu/phxboot-b21gu
                         expect_log "OFF FAILED: SHOWFULLNAME reads .1., not the user.s .absent. \(rc 1\)"; expect_sfn true; expect_b21orig absent; expect_log 'SUCCESS'; expect_killall; go b21_off_fails; }
 ALL="squat_late fb_first squat_neither nodesk_rearm nodesk_failed nodesk_noauto fail_marks success_clears squat_happy squat_noauto squat_killswitch squat_mark squat_metal_fail squat_user squat_crash nodesk_no_boot_arm happy metal_stderr_guard metal_fail phxfb_fail nmxaccel_fail user_logged killswitch mark_recovery not_desktop crash_loop ws_norestart agdc_fail agdc_never agdc_late vcn_off vcn_up vcn_fail b15_off b15_on b15_missing b15_nodesk m7_off m7_on m7_light_fail m7_bind_fail m7_missing m7_no_late_smu m7_phase_ok_smu m7_light_fail_vcn aoc_off aoc_modes aoc_144flag term_in_watch squat_term_in_watch hotplug_off hotplug_on hotplug_bootarg hotplug_bootarg_like hotplug_fail hotplug_nohead1 hotplug_nom7 hotplug_nodesk gamma_off gamma_on gamma_pref_true gamma_pref_absent gamma_nocdpref gamma_busy gamma_busy_stuck gamma_fail gamma_nohead1 gamma_nodesk flags_both flags_term aocrate_off aocrate_144 aocrate_144_space aocrate_60 aocrate_last_60 aocrate_last_144 aocrate_last_none aocrate_last_bad aocrate_nolist aocrate_aoc144flag aocrate_nob15flags aocrate_nohead1 aocrate_unaligned aocrate_nom7 aocrate_old_accel aocrate_nmodes aocrate_b15_gone aocrate_set_fail aocrate_resync_bad aocrate_nodesk aocrate_user term_late_watch squat_term_late_watch term_late_restart term_late_arm squat_crash_shutdown_term ws_crash_oldkext gate_fix gate_session_race gate_cold_twice gate_bootarg gate_no_list gate_open_fails gate_resync_opens gate_late_oid gate_noresync_rate v4_race_repro v4_leftover v4_leftover_import_fail v4_leftover_moved dispovr_off dispovr_on dispovr_missing dispovr_fail dispovr_hang dispovr_real dispovr_real_twice one_aoc one_aoc_m7off one_aoc_no_solo one_aoc_refused one_aoc_noflag one_aoc_resync_bad two_unaligned_no_solo one_acer silent_crash_loop silent_crash_once late_silent late_logout dpwatch_off dpwatch_on dpwatch_empty dpwatch_l2 dpwatch_l2_old dpwatch_nooid dpwatch_badflag dpwatch_bootarg dpwatch_nodesk dpwatch_events dpwatch_fail_ev dpwatch_quiet dpwatch_unarmed_ev hp0_off hp0_on hp0_l2 hp0_badflag hp0_nooid hp0_bootarg hp0_nodesk hp0_fail b21_start b21_happy b21_user_true b21_user_false b21_gop b21_metal_fail b21_crash_loop b21_late_revert b21_shutdown b21_term_nocfp_false b21_term_nocfp_true b21_attempt_term b21_flag_off b21_flag_off_left b21_two_boots b21_off_fails"
 if [[ "$DAEMON" = *navi32* ]]; then
+# Simulate sparse polling, asynchronous reports and rotated DiagnosticReports.
+watch_schedule(){
+  world; NOWATCH=0; WATCHMAX=4
+  printf '%s\n' "$@" >"$ST/watch-schedule"
+}
+sc_watch_boundary(){ watch_schedule '100 a' '400 b'; expect_log 'WindowServer hung 2x on GPU'; expect_reboot; go watch_boundary; }
+sc_watch_expired(){ watch_schedule '100 a' '415 b'; expect_nolog 'reverting to GOP'; expect_no_reboot; go watch_expired; }
+sc_watch_rotated(){ watch_schedule '100 a' '115 rotate b'; expect_log 'WindowServer hung 2x on GPU'; expect_reboot; go watch_rotated; }
+sc_watch_expired_rotate(){ watch_schedule '100 a' '415 rotate b'; expect_nolog 'reverting to GOP'; expect_no_reboot; go watch_expired_rotate; }
+sc_watch_new_pair(){ watch_schedule '100 a' '415 b' '430 c'; expect_log 'WindowServer hung 2x on GPU'; expect_reboot; go watch_new_pair; }
+sc_watch_duplicate(){ watch_schedule '100 a' '115 corpse' '130 rotate a'; expect_nolog 'reverting to GOP'; expect_no_reboot; go watch_duplicate; }
+sc_watch_burst(){ watch_schedule '100 a b'; expect_log 'WindowServer hung 2x on GPU'; expect_reboot; go watch_burst; }
+sc_watch_clock_back(){ watch_schedule '300 a' '100 b'; expect_nolog 'reverting to GOP'; expect_no_reboot; go watch_clock_back; }
+sc_watch_silent_expired(){ watch_schedule '100 corpse' '415 corpse'; expect_nolog 'reverting to GOP'; expect_no_reboot; go watch_silent_expired; }
+sc_watch_staggered(){ watch_schedule '100 a' '115 corpse' '415 corpse'; expect_log 'WindowServer hung 2x on GPU'; expect_reboot; go watch_staggered; }
+ALL="$ALL watch_boundary watch_expired watch_rotated watch_expired_rotate watch_new_pair watch_duplicate watch_burst watch_clock_back watch_silent_expired watch_staggered"
   # The Metal plugin stops at its first match. A deny after '*' is ineffective.
   expect_drawing_fallbacks(){
     expect_cmd 'rules="$FR/Library/GPUBundles/nvmtl-allow.txt"; grep -Fxq "*" "$rules" && ! grep -Fxq -- "-WindowServer" "$rules"'

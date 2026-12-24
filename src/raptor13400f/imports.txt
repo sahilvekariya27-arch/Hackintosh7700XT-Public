@@ -1,0 +1,13 @@
+___bzero
+___stack_chk_fail
+___stack_chk_guard
+_absolutetime_to_nanoseconds
+_clock_get_uptime
+_kauth_cred_get
+_kauth_cred_issuser
+_mp_rendezvous_no_intrs
+_rdmsr_carefully
+_snprintf
+_sysctl__debug_children
+_sysctl_register_oid
+_sysctl_unregister_oid
